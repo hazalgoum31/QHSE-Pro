@@ -1,0 +1,6 @@
+{
+  "name": "QHSE Pro",
+  "description": "Multi-site Quality, Health, Safety, and Environment management platform with 5x5 risk matrix, fire safety, incidents, audits, CAPA, emergency plans, quality tools, environment metrics, and role-based access control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,981 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Hardened Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(slug) {
+      return slug is string && slug.size() >= 2 && slug.size() <= 48 && slug.matches('^[a-z0-9\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isPlatformOwner() {
+      return isVerified() && (
+        request.auth.token.email == 'hamouda14250@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function profileExists() {
+      return isVerified() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasActiveProfile() {
+      return profileExists() && myProfile().status == 'active';
+    }
+
+    function isOrgMember(orgId) {
+      return isPlatformOwner() || (
+        hasActiveProfile() &&
+        orgId is string &&
+        myProfile().orgId == orgId
+      );
+    }
+
+    function isOrgAdmin(orgId) {
+      return isPlatformOwner() || (
+        hasActiveProfile() &&
+        orgId is string &&
+        myProfile().orgId == orgId &&
+        myProfile().role == 'admin'
+      );
+    }
+
+    function hasOrgSiteAccess(orgId, siteId) {
+      return isOrgAdmin(orgId) || (
+        isOrgMember(orgId) &&
+        siteId is string &&
+        siteId in myProfile().siteIds
+      );
+    }
+
+    function isStr(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isOptNum(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    function isValidStringArray(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidOrganization(data) {
+      return data.keys().hasAll([
+          'name', 'slug', 'adminEmail', 'plan', 'subscriptionStatus',
+          'subscriptionStartsAt', 'subscriptionExpiresAt', 'maxSites',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'slug', 'adminEmail', 'country', 'phone', 'plan', 'subscriptionStatus',
+          'subscriptionStartsAt', 'subscriptionExpiresAt', 'maxSites', 'annualPriceUsd',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && isStr(data.name, 2, 140)
+        && isValidSlug(data.slug)
+        && isStr(data.adminEmail, 3, 160)
+        && isOptStr(data, 'country', 80)
+        && isOptStr(data, 'phone', 40)
+        && data.plan in ['trial', 'annual', 'enterprise']
+        && data.subscriptionStatus in ['active', 'trial', 'expired', 'suspended']
+        && isStr(data.subscriptionStartsAt, 8, 30)
+        && isStr(data.subscriptionExpiresAt, 8, 30)
+        && data.maxSites is int && data.maxSites >= 1 && data.maxSites <= 500
+        && isOptNum(data, 'annualPriceUsd')
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrgDirectory(data) {
+      return data.keys().hasAll(['orgId', 'name', 'slug', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'name', 'slug', 'active', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isStr(data.name, 2, 140)
+        && isValidSlug(data.slug)
+        && data.active is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrgRequest(data) {
+      return data.keys().hasAll(['orgName', 'slugWanted', 'contactName', 'adminEmail', 'expectedSites', 'status', 'createdAt'])
+        && data.keys().hasOnly(['orgName', 'slugWanted', 'contactName', 'adminEmail', 'phone', 'country', 'expectedSites', 'message', 'status', 'createdOrgId', 'createdAt'])
+        && isStr(data.orgName, 2, 140)
+        && isValidSlug(data.slugWanted)
+        && isStr(data.contactName, 2, 120)
+        && isStr(data.adminEmail, 3, 160)
+        && isOptStr(data, 'phone', 40)
+        && isOptStr(data, 'country', 80)
+        && data.expectedSites is int && data.expectedSites >= 1 && data.expectedSites <= 500
+        && isOptStr(data, 'message', 600)
+        && data.status in ['pending', 'approved', 'rejected']
+        && isOptStr(data, 'createdOrgId', 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['orgId', 'email', 'displayName', 'role', 'status', 'siteIds', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'email', 'displayName', 'jobTitle', 'role', 'status', 'siteIds', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isStr(data.email, 3, 160)
+        && isStr(data.displayName, 1, 120)
+        && isOptStr(data, 'jobTitle', 120)
+        && data.role in ['admin', 'site_manager']
+        && data.status in ['active', 'pending', 'suspended']
+        && isValidStringArray(data.siteIds, 25)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['email', 'displayName', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'grantedBy', 'createdAt'])
+        && isStr(data.email, 3, 160)
+        && isStr(data.displayName, 1, 120)
+        && isStr(data.grantedBy, 1, 128)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSite(data) {
+      return data.keys().hasAll(['orgId', 'code', 'name', 'region', 'active', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'code', 'name', 'region', 'managerName', 'managerEmail', 'workHoursMonth', 'active', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isStr(data.code, 2, 32) && data.code.matches('^[a-zA-Z0-9_\\-]+$')
+        && isStr(data.name, 2, 140)
+        && isStr(data.region, 0, 120)
+        && isOptStr(data, 'managerName', 120)
+        && isOptStr(data, 'managerEmail', 160)
+        && isOptNum(data, 'workHoursMonth')
+        && data.active is bool
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRisk(data) {
+      return data.keys().hasAll([
+          'orgId', 'siteId', 'code', 'process', 'activity', 'hazardSource', 'potentialHazard',
+          'consequences', 'category', 'referenceType', 'ownerName',
+          'initialSeverity', 'initialProbability', 'initialScore',
+          'residualSeverity', 'residualProbability', 'residualScore',
+          'status', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orgId', 'siteId', 'code', 'process', 'activity', 'hazardSource', 'potentialHazard',
+          'consequences', 'category', 'referenceType', 'referenceSource', 'ownerName',
+          'initialSeverity', 'initialProbability', 'initialScore',
+          'controlElimination', 'controlSubstitution', 'controlEngineering', 'controlAdministrative', 'controlPpe',
+          'residualSeverity', 'residualProbability', 'residualScore', 'reductionPct',
+          'reviewDate', 'reviewNote', 'status', 'archiveReason',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && isStr(data.process, 1, 140)
+        && isStr(data.activity, 1, 160)
+        && isStr(data.hazardSource, 1, 300)
+        && isStr(data.potentialHazard, 1, 300)
+        && isStr(data.consequences, 1, 400)
+        && data.category in ['safety', 'health', 'environment', 'quality', 'fire']
+        && data.referenceType in ['legal', 'recommendation']
+        && isOptStr(data, 'referenceSource', 200)
+        && isStr(data.ownerName, 1, 120)
+        && data.initialSeverity is int && data.initialSeverity >= 1 && data.initialSeverity <= 5
+        && data.initialProbability is int && data.initialProbability >= 1 && data.initialProbability <= 5
+        && data.initialScore is int && data.initialScore == data.initialSeverity * data.initialProbability
+        && isOptStr(data, 'controlElimination', 300)
+        && isOptStr(data, 'controlSubstitution', 300)
+        && isOptStr(data, 'controlEngineering', 300)
+        && isOptStr(data, 'controlAdministrative', 300)
+        && isOptStr(data, 'controlPpe', 300)
+        && data.residualSeverity is int && data.residualSeverity >= 1 && data.residualSeverity <= 5
+        && data.residualProbability is int && data.residualProbability >= 1 && data.residualProbability <= 5
+        && data.residualScore is int && data.residualScore == data.residualSeverity * data.residualProbability
+        && isOptNum(data, 'reductionPct')
+        && isOptStr(data, 'reviewDate', 30)
+        && isOptStr(data, 'reviewNote', 400)
+        && data.status in ['active', 'archived']
+        && isOptStr(data, 'archiveReason', 300)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRiskHistory(data) {
+      return data.keys().hasAll(['orgId', 'riskId', 'siteId', 'action', 'note', 'newScore', 'newStatus', 'ownerId', 'actorName', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'riskId', 'siteId', 'action', 'note', 'prevScore', 'newScore', 'prevStatus', 'newStatus', 'ownerId', 'actorName', 'createdAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.riskId)
+        && isValidId(data.siteId)
+        && data.action in ['created', 'updated', 'reviewed', 'capa_linked', 'archived', 'restored']
+        && isStr(data.note, 0, 500)
+        && isOptNum(data, 'prevScore')
+        && data.newScore is int && data.newScore >= 1 && data.newScore <= 25
+        && isOptStr(data, 'prevStatus', 30)
+        && isStr(data.newStatus, 1, 30)
+        && isValidId(data.ownerId)
+        && isStr(data.actorName, 1, 120)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFireEquipment(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'code', 'zone', 'type', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'code', 'zone', 'type', 'manufacturer', 'capacity', 'mfgDate', 'nextInspectionDate', 'hydroTestDate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && isStr(data.zone, 1, 140)
+        && data.type in ['co2', 'powder', 'foam', 'water', 'ria', 'hydrant', 'detector', 'panel']
+        && isOptStr(data, 'manufacturer', 120)
+        && isOptStr(data, 'capacity', 60)
+        && isOptStr(data, 'mfgDate', 30)
+        && isOptStr(data, 'nextInspectionDate', 30)
+        && isOptStr(data, 'hydroTestDate', 30)
+        && data.status in ['compliant', 'needs_maintenance', 'non_compliant', 'out_of_service']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFireInspection(data) {
+      return data.keys().hasAll(['orgId', 'equipmentId', 'equipmentCode', 'siteId', 'inspectorName', 'inspectedAt', 'pressureOk', 'sealOk', 'hoseOk', 'signageOk', 'accessOk', 'testValid', 'result', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'equipmentId', 'equipmentCode', 'siteId', 'inspectorName', 'inspectedAt', 'pressureOk', 'sealOk', 'hoseOk', 'signageOk', 'accessOk', 'testValid', 'result', 'notes', 'linkedCapaId', 'ownerId', 'createdAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.equipmentId)
+        && isStr(data.equipmentCode, 1, 40)
+        && isValidId(data.siteId)
+        && isStr(data.inspectorName, 1, 120)
+        && isStr(data.inspectedAt, 1, 30)
+        && data.pressureOk is bool
+        && data.sealOk is bool
+        && data.hoseOk is bool
+        && data.signageOk is bool
+        && data.accessOk is bool
+        && data.testValid is bool
+        && data.result in ['compliant', 'needs_maintenance', 'non_compliant', 'out_of_service']
+        && isOptStr(data, 'notes', 500)
+        && isOptStr(data, 'linkedCapaId', 128)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAction(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'code', 'sourceType', 'actionType', 'title', 'description', 'priority', 'assigneeName', 'dueDate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'code', 'sourceType', 'sourceId', 'sourceRef', 'actionType', 'title', 'description', 'rootCause', 'priority', 'assigneeName', 'dueDate', 'status', 'evidence', 'verificationNote', 'verifiedBy', 'effective', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && data.sourceType in ['risk', 'fire', 'incident', 'audit', 'quality', 'environment', 'emergency']
+        && isOptStr(data, 'sourceId', 128)
+        && isOptStr(data, 'sourceRef', 120)
+        && data.actionType in ['corrective', 'preventive']
+        && isStr(data.title, 1, 200)
+        && isStr(data.description, 1, 600)
+        && isOptStr(data, 'rootCause', 400)
+        && data.priority in ['low', 'medium', 'high', 'critical']
+        && isStr(data.assigneeName, 1, 120)
+        && isStr(data.dueDate, 1, 30)
+        && data.status in ['open', 'in_progress', 'completed', 'verified']
+        && isOptStr(data, 'evidence', 500)
+        && isOptStr(data, 'verificationNote', 500)
+        && isOptStr(data, 'verifiedBy', 120)
+        && isOptBool(data, 'effective')
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIncident(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'code', 'date', 'location', 'type', 'title', 'description', 'lostWorkDays', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'code', 'date', 'location', 'type', 'title', 'description', 'lostWorkDays', 'why1', 'why2', 'why3', 'why4', 'why5', 'rootCause', 'immediateAction', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && isStr(data.date, 1, 30)
+        && isStr(data.location, 1, 160)
+        && data.type in ['work_accident', 'minor_injury', 'lti', 'near_miss', 'stop_card']
+        && isStr(data.title, 1, 200)
+        && isStr(data.description, 1, 800)
+        && data.lostWorkDays is int && data.lostWorkDays >= 0 && data.lostWorkDays <= 10000
+        && isOptStr(data, 'why1', 240)
+        && isOptStr(data, 'why2', 240)
+        && isOptStr(data, 'why3', 240)
+        && isOptStr(data, 'why4', 240)
+        && isOptStr(data, 'why5', 240)
+        && isOptStr(data, 'rootCause', 400)
+        && isOptStr(data, 'immediateAction', 400)
+        && data.status in ['open', 'investigating', 'closed']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAudit(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'code', 'standard', 'auditorName', 'auditDate', 'scope', 'findingsCount', 'ncCount', 'scorePct', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'code', 'standard', 'standardVersion', 'auditorName', 'auditDate', 'scope', 'findingsCount', 'ncCount', 'scorePct', 'status', 'notes', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && data.standard in ['ISO 9001', 'ISO 14001', 'ISO 45001', 'ISO 17025', '5S', 'Internal', 'Regulatory']
+        && isOptStr(data, 'standardVersion', 40)
+        && isStr(data.auditorName, 1, 120)
+        && isStr(data.auditDate, 1, 30)
+        && isStr(data.scope, 1, 300)
+        && data.findingsCount is int && data.findingsCount >= 0 && data.findingsCount <= 500
+        && data.ncCount is int && data.ncCount >= 0 && data.ncCount <= 500
+        && data.scorePct is number && data.scorePct >= 0 && data.scorePct <= 100
+        && data.status in ['planned', 'in_progress', 'completed']
+        && isOptStr(data, 'notes', 800)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlan(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'code', 'title', 'planType', 'scenarios', 'nextDrillDate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'code', 'title', 'planType', 'scenarios', 'responseTeam', 'contactInfo', 'resources', 'nextDrillDate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && isStr(data.title, 1, 200)
+        && data.planType in ['PII', 'PPI', 'evacuation', 'fire_fighting']
+        && isStr(data.scenarios, 1, 500)
+        && isOptStr(data, 'responseTeam', 400)
+        && isOptStr(data, 'contactInfo', 300)
+        && isOptStr(data, 'resources', 400)
+        && isStr(data.nextDrillDate, 1, 30)
+        && data.status in ['active', 'review_due', 'archived']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDrill(data) {
+      return data.keys().hasAll(['orgId', 'planId', 'planCode', 'siteId', 'scenario', 'drillDate', 'participantsCount', 'responseTimeMin', 'outcome', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'planId', 'planCode', 'siteId', 'scenario', 'drillDate', 'participantsCount', 'responseTimeMin', 'outcome', 'positives', 'improvements', 'ownerId', 'createdAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.planId)
+        && isStr(data.planCode, 1, 40)
+        && isValidId(data.siteId)
+        && isStr(data.scenario, 1, 200)
+        && isStr(data.drillDate, 1, 30)
+        && data.participantsCount is int && data.participantsCount >= 0 && data.participantsCount <= 5000
+        && data.responseTimeMin is number && data.responseTimeMin >= 0 && data.responseTimeMin <= 600
+        && data.outcome in ['passed', 'needs_improvement', 'failed']
+        && isOptStr(data, 'positives', 500)
+        && isOptStr(data, 'improvements', 500)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPdca(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'code', 'title', 'phase', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'code', 'title', 'phase', 'planNote', 'doNote', 'checkNote', 'actNote', 'targetMetric', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.code, 1, 40)
+        && isStr(data.title, 1, 200)
+        && data.phase in ['plan', 'do', 'check', 'act']
+        && isOptStr(data, 'planNote', 500)
+        && isOptStr(data, 'doNote', 500)
+        && isOptStr(data, 'checkNote', 500)
+        && isOptStr(data, 'actNote', 500)
+        && isOptStr(data, 'targetMetric', 160)
+        && data.status in ['active', 'completed']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSwot(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'category', 'title', 'impact', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'category', 'title', 'description', 'impact', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && data.category in ['strength', 'weakness', 'opportunity', 'threat']
+        && isStr(data.title, 1, 200)
+        && isOptStr(data, 'description', 500)
+        && data.impact in ['low', 'medium', 'high']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIshikawa(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'problemTitle', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'problemTitle', 'man', 'machine', 'method', 'material', 'environment', 'measurement', 'conclusion', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.problemTitle, 1, 200)
+        && isOptStr(data, 'man', 400)
+        && isOptStr(data, 'machine', 400)
+        && isOptStr(data, 'method', 400)
+        && isOptStr(data, 'material', 400)
+        && isOptStr(data, 'environment', 400)
+        && isOptStr(data, 'measurement', 400)
+        && isOptStr(data, 'conclusion', 500)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEnvMetric(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'period', 'electricityKwh', 'waterM3', 'wasteTotalKg', 'wasteRecycledKg', 'wasteHazardousKg', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'period', 'electricityKwh', 'waterM3', 'wasteTotalKg', 'wasteRecycledKg', 'wasteHazardousKg', 'co2EstKg', 'sourceNote', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.orgId)
+        && isValidId(data.siteId)
+        && isStr(data.period, 7, 7) && data.period.matches('^\\d{4}-\\d{2}$')
+        && data.electricityKwh is number && data.electricityKwh >= 0
+        && data.waterM3 is number && data.waterM3 >= 0
+        && data.wasteTotalKg is number && data.wasteTotalKg >= 0
+        && data.wasteRecycledKg is number && data.wasteRecycledKg >= 0
+        && data.wasteHazardousKg is number && data.wasteHazardousKg >= 0
+        && isOptNum(data, 'co2EstKg')
+        && isOptStr(data, 'sourceNote', 300)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvitation(data) {
+      return data.keys().hasAll(['orgId', 'email', 'displayName', 'role', 'siteIds', 'status', 'expiresAt', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'email', 'displayName', 'role', 'siteIds', 'status', 'expiresAt', 'ownerId', 'createdAt'])
+        && isValidId(data.orgId)
+        && isStr(data.email, 3, 160)
+        && isStr(data.displayName, 1, 120)
+        && data.role in ['admin', 'site_manager']
+        && isValidStringArray(data.siteIds, 25)
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isStr(data.expiresAt, 10, 40)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBackup(data) {
+      return data.keys().hasAll(['orgId', 'label', 'ownerId', 'createdByName', 'totalDocs', 'collectionsCount', 'formatVersion', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'label', 'ownerId', 'createdByName', 'totalDocs', 'collectionsCount', 'formatVersion', 'createdAt'])
+        && isValidId(data.orgId)
+        && isStr(data.label, 1, 140)
+        && isValidId(data.ownerId)
+        && isStr(data.createdByName, 1, 120)
+        && data.totalDocs is int && data.totalDocs >= 0
+        && data.collectionsCount is int && data.collectionsCount >= 0
+        && isStr(data.formatVersion, 1, 20)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBackupChunk(data) {
+      return data.keys().hasAll(['collectionName', 'chunkIndex', 'docsCount', 'docs', 'createdAt'])
+        && data.keys().hasOnly(['collectionName', 'chunkIndex', 'docsCount', 'docs', 'createdAt'])
+        && isStr(data.collectionName, 1, 60)
+        && data.chunkIndex is int && data.chunkIndex >= 0
+        && data.docsCount is int && data.docsCount >= 0
+        && data.docs is list && data.docs.size() <= 50
+        && data.createdAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['orgId', 'siteId', 'module', 'action', 'summary', 'ownerId', 'actorName', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'siteId', 'module', 'action', 'targetId', 'summary', 'ownerId', 'actorName', 'createdAt'])
+        && isValidId(data.orgId)
+        && isStr(data.siteId, 1, 128)
+        && isStr(data.module, 1, 40)
+        && isStr(data.action, 1, 60)
+        && isOptStr(data, 'targetId', 128)
+        && isStr(data.summary, 1, 400)
+        && isValidId(data.ownerId)
+        && isStr(data.actorName, 1, 120)
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Collection Match Rules ----
+
+    match /organizations/{orgId} {
+      allow get: if isValidId(orgId) && (
+        isPlatformOwner() ||
+        (profileExists() && myProfile().orgId == orgId) ||
+        (isVerified() && existing().adminEmail == request.auth.token.email)
+      );
+      allow list: if isPlatformOwner();
+      allow create: if isValidId(orgId) && isPlatformOwner() && isValidOrganization(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(orgId) && isPlatformOwner() && isValidOrganization(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // Public-safe slug directory (no PII; get by exact slug only, no public list)
+    match /orgDirectory/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if isPlatformOwner();
+      allow create: if isValidSlug(slug) && isPlatformOwner() && isValidOrgDirectory(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidSlug(slug) && isPlatformOwner() && isValidOrgDirectory(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidSlug(slug) && isPlatformOwner();
+    }
+
+    // Prospective organization workspace requests
+    match /orgRequests/{reqId} {
+      allow get: if isValidId(reqId) && isPlatformOwner();
+      allow list: if isPlatformOwner();
+      allow create: if isValidId(reqId) && isValidOrgRequest(incoming())
+        && incoming().status == 'pending'
+        && !('createdOrgId' in incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(reqId) && isPlatformOwner() && isValidOrgRequest(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(reqId) && isPlatformOwner();
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (
+        isPlatformOwner() ||
+        (isSignedIn() && request.auth.uid == userId) ||
+        isOrgAdmin(existing().orgId)
+      );
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        myProfile().role == 'admin' &&
+        resource.data.orgId == myProfile().orgId
+      );
+      allow create: if isValidId(userId) && isVerified() && isValidUser(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isPlatformOwner() || (
+            request.auth.uid == userId
+            && incoming().email == request.auth.token.email
+            && incoming().siteIds.size() == 0
+            && (
+              // Designated Org Admin auto-activated when matching organization.adminEmail
+              (
+                incoming().role == 'admin'
+                && incoming().status == 'active'
+                && exists(/databases/$(database)/documents/organizations/$(incoming().orgId))
+                && get(/databases/$(database)/documents/organizations/$(incoming().orgId)).data.adminEmail == request.auth.token.email
+              ) ||
+              // Site manager joining organization starts pending
+              (
+                incoming().role == 'site_manager'
+                && incoming().status == 'pending'
+                && (incoming().orgId == 'unassigned' || exists(/databases/$(database)/documents/organizations/$(incoming().orgId)))
+              )
+            )
+          )
+        );
+      allow update: if isValidId(userId) && isVerified() && isValidUser(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isPlatformOwner() || (
+            isOrgAdmin(existing().orgId)
+            && incoming().orgId == existing().orgId
+          ) || (
+            request.auth.uid == userId
+            && incoming().orgId == existing().orgId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'jobTitle', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isPlatformOwner() || (isSignedIn() && request.auth.uid == userId));
+      allow list: if isPlatformOwner();
+      allow create: if isValidId(userId) && isPlatformOwner() && isValidAdminMarker(incoming()) && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId) && isPlatformOwner() && userId != request.auth.uid;
+    }
+
+    match /sites/{siteId} {
+      allow get: if isValidId(siteId) && hasOrgSiteAccess(existing().orgId, siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.id in myProfile().siteIds)
+      );
+      allow create: if isValidId(siteId) && isOrgAdmin(incoming().orgId) && isValidSite(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(siteId) && isOrgAdmin(existing().orgId) && isValidSite(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /risks/{riskId} {
+      allow get: if isValidId(riskId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(riskId) && isVerified() && isValidRisk(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().status == 'active'
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if isValidId(riskId) && isVerified() && isValidRisk(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().siteId == existing().siteId
+        && incoming().updatedAt == request.time
+        && (
+          isOrgAdmin(existing().orgId) || (
+            hasOrgSiteAccess(existing().orgId, existing().siteId)
+            && existing().status == 'active'
+            && incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'process', 'activity', 'hazardSource', 'potentialHazard', 'consequences',
+              'category', 'referenceType', 'referenceSource', 'ownerName',
+              'initialSeverity', 'initialProbability', 'initialScore',
+              'controlElimination', 'controlSubstitution', 'controlEngineering', 'controlAdministrative', 'controlPpe',
+              'residualSeverity', 'residualProbability', 'residualScore', 'reductionPct',
+              'reviewDate', 'reviewNote', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /riskHistory/{historyId} {
+      allow get: if isValidId(historyId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(historyId) && isVerified() && isValidRiskHistory(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /fireEquipment/{eqId} {
+      allow get: if isValidId(eqId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(eqId) && isVerified() && isValidFireEquipment(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if isValidId(eqId) && isVerified() && isValidFireEquipment(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().siteId == existing().siteId
+        && incoming().updatedAt == request.time
+        && (
+          isOrgAdmin(existing().orgId) || (
+            hasOrgSiteAccess(existing().orgId, existing().siteId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'zone', 'type', 'manufacturer', 'capacity', 'mfgDate', 'nextInspectionDate', 'hydroTestDate', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(eqId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /fireInspections/{inspId} {
+      allow get: if isValidId(inspId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(inspId) && isVerified() && isValidFireInspection(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /actions/{actionId} {
+      allow get: if isValidId(actionId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(actionId) && isVerified() && isValidAction(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isOrgAdmin(incoming().orgId) || incoming().status != 'verified')
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if isValidId(actionId) && isVerified() && isValidAction(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().siteId == existing().siteId
+        && incoming().updatedAt == request.time
+        && (
+          isOrgAdmin(existing().orgId) || (
+            hasOrgSiteAccess(existing().orgId, existing().siteId)
+            && existing().status != 'verified'
+            && incoming().status in ['open', 'in_progress', 'completed']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'description', 'rootCause', 'priority', 'assigneeName', 'dueDate', 'status', 'evidence', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /incidents/{incidentId} {
+      allow get: if isValidId(incidentId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(incidentId) && isVerified() && isValidIncident(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if isValidId(incidentId) && isVerified() && isValidIncident(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().siteId == existing().siteId
+        && incoming().updatedAt == request.time
+        && (
+          isOrgAdmin(existing().orgId) || (
+            hasOrgSiteAccess(existing().orgId, existing().siteId)
+            && existing().status != 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'location', 'type', 'title', 'description', 'lostWorkDays',
+              'why1', 'why2', 'why3', 'why4', 'why5', 'rootCause', 'immediateAction', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /audits/{auditId} {
+      allow get: if isValidId(auditId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(auditId) && isOrgAdmin(incoming().orgId) && isValidAudit(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(auditId) && isOrgAdmin(existing().orgId) && isValidAudit(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(auditId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /plans/{planId} {
+      allow get: if isValidId(planId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(planId) && isVerified() && isValidPlan(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if isValidId(planId) && isVerified() && isValidPlan(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().siteId == existing().siteId
+        && incoming().updatedAt == request.time
+        && (
+          isOrgAdmin(existing().orgId) || (
+            hasOrgSiteAccess(existing().orgId, existing().siteId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'planType', 'scenarios', 'responseTeam', 'contactInfo', 'resources', 'nextDrillDate', 'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /drills/{drillId} {
+      allow get: if isValidId(drillId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
+      allow list: if isPlatformOwner() || (
+        hasActiveProfile() &&
+        resource.data.orgId == myProfile().orgId &&
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
+      );
+      allow create: if isValidId(drillId) && isVerified() && isValidDrill(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /qualityPdca/{pdcaId} {
+      allow get: if isValidId(pdcaId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(pdcaId) && isOrgAdmin(incoming().orgId) && isValidPdca(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(pdcaId) && isOrgAdmin(existing().orgId) && isValidPdca(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(pdcaId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /swot/{swotId} {
+      allow get: if isValidId(swotId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(swotId) && isOrgAdmin(incoming().orgId) && isValidSwot(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(swotId) && isOrgAdmin(existing().orgId) && isValidSwot(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(swotId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /ishikawa/{ishikawaId} {
+      allow get: if isValidId(ishikawaId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(ishikawaId) && isOrgAdmin(incoming().orgId) && isValidIshikawa(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ishikawaId) && isOrgAdmin(existing().orgId) && isValidIshikawa(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(ishikawaId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /envMetrics/{metricId} {
+      allow get: if isValidId(metricId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(metricId) && isOrgAdmin(incoming().orgId) && isValidEnvMetric(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(metricId) && isOrgAdmin(existing().orgId) && isValidEnvMetric(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(metricId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /userInvitations/{invId} {
+      allow get: if isValidId(invId) && (isOrgAdmin(existing().orgId) || (isVerified() && existing().email == request.auth.token.email));
+      allow list: if isPlatformOwner()
+        || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId)
+        || (isVerified() && resource.data.email == request.auth.token.email);
+      allow create: if isValidId(invId) && isOrgAdmin(incoming().orgId) && isValidInvitation(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(invId) && isOrgAdmin(existing().orgId) && isValidInvitation(incoming())
+        && incoming().orgId == existing().orgId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(invId) && isOrgAdmin(existing().orgId);
+    }
+
+    match /backups/{backupId} {
+      allow get: if isValidId(backupId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(backupId) && isOrgAdmin(incoming().orgId) && isValidBackup(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(backupId) && isOrgAdmin(existing().orgId);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(backupId) && isValidId(chunkId) && isOrgAdmin(get(/databases/$(database)/documents/backups/$(backupId)).data.orgId);
+        allow list: if isValidId(backupId) && isOrgAdmin(get(/databases/$(database)/documents/backups/$(backupId)).data.orgId);
+        allow create: if isValidId(backupId) && isValidId(chunkId)
+          && exists(/databases/$(database)/documents/backups/$(backupId))
+          && isOrgAdmin(get(/databases/$(database)/documents/backups/$(backupId)).data.orgId)
+          && isValidBackupChunk(incoming())
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(backupId) && isValidId(chunkId) && isOrgAdmin(get(/databases/$(database)/documents/backups/$(backupId)).data.orgId);
+      }
+    }
+
+    match /activityLog/{logId} {
+      allow get: if isValidId(logId) && isOrgAdmin(existing().orgId);
+      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow create: if isValidId(logId) && isVerified() && isValidActivityLog(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && (isOrgAdmin(incoming().orgId) || hasOrgSiteAccess(incoming().orgId, incoming().siteId));
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,591 @@
+import { useRef, useState } from 'react';
+import { Check, Copy, DatabaseBackup, Download, Plus, Upload } from 'lucide-react';
+import { downloadJson } from '../../lib/exportUtils';
+import { getTranslations } from '../../lib/i18n';
+import {
+  buildJsonBackupPayload,
+  buildOrgLink,
+  createCloudBackup,
+  createInvitation,
+  restoreFromCloudBackup,
+  restoreMergeFromPayload,
+  revokeInvitation,
+  saveSite,
+  seedSampleOperationalData,
+  updateUserAdmin,
+} from '../../lib/firestoreService';
+import { formatTimestamp } from '../../lib/riskUtils';
+import type { Lang, Organization, QhseDataBundle, Site, UserProfile, UserRole, UserStatus } from '../../types/qhse';
+import { EmptyState, Field, FilterTabs, inputCls, Modal, PageHeader, primaryBtnCls, secondaryBtnCls, statusColorClass, textActionBtnCls } from '../ui/Primitives';
+import { PWAInstallButton } from '../ui/PWAInstallButton';
+
+interface Props {
+  orgId: string;
+  organization: Organization | null;
+  bundle: QhseDataBundle;
+  lang: Lang;
+  profile: UserProfile | null;
+  onRefresh: () => Promise<void>;
+}
+
+const MAX_JSON_BYTES = 15 * 1024 * 1024; // 15 MB limit per spec
+
+export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefresh }: Props) {
+  const t = getTranslations(lang);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [tab, setTab] = useState<'users' | 'sites' | 'backup' | 'activity'>('users');
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState('');
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const [siteOpen, setSiteOpen] = useState(false);
+  const [siteForm, setSiteForm] = useState({
+    id: '' as string | undefined,
+    code: '',
+    name: '',
+    region: '',
+    managerName: '',
+    managerEmail: '',
+    workHoursMonth: 24000,
+    active: true,
+  });
+
+  const [invOpen, setInvOpen] = useState(false);
+  const [invForm, setInvForm] = useState({
+    email: '',
+    displayName: '',
+    role: 'site_manager' as UserRole,
+    siteIds: [] as string[],
+  });
+
+  const [editUser, setEditUser] = useState<UserProfile | null>(null);
+  const [userPatch, setUserPatch] = useState({
+    displayName: '',
+    jobTitle: '',
+    role: 'site_manager' as UserRole,
+    status: 'active' as UserStatus,
+    siteIds: [] as string[],
+  });
+
+  const [backupLabel, setBackupLabel] = useState(`QHSE Backup ${new Date().toISOString().slice(0, 10)}`);
+
+  const toggleSiteInList = (list: string[], id: string) =>
+    list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+
+  const handleSaveSite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!siteForm.id && organization && bundle.sites.length >= organization.maxSites) {
+      setMsg(t.saas.siteLimitReached);
+      setSiteOpen(false);
+      return;
+    }
+    setSaving(true);
+    try {
+      await saveSite(orgId, siteForm, profile);
+      setSiteOpen(false);
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateInvitation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await createInvitation(orgId, invForm, profile);
+      setInvOpen(false);
+      setInvForm({ email: '', displayName: '', role: 'site_manager', siteIds: [] });
+      setMsg(t.admin.invNote);
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUser) return;
+    setSaving(true);
+    try {
+      await updateUserAdmin(orgId, editUser, userPatch, profile);
+      setEditUser(null);
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCloudBackup = async () => {
+    setSaving(true);
+    setMsg('');
+    try {
+      await createCloudBackup(orgId, bundle, backupLabel, profile);
+      setMsg(`Cloud backup created: ${backupLabel}`);
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleExportJson = () => {
+    const payload = buildJsonBackupPayload(bundle, backupLabel, orgId);
+    downloadJson(`qhse-pro-backup-${new Date().toISOString().slice(0, 10)}.json`, payload);
+  };
+
+  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > MAX_JSON_BYTES) {
+      setMsg('File exceeds 15 MB limit.');
+      return;
+    }
+    setSaving(true);
+    setMsg('');
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed.collections !== 'object') {
+        setMsg('Invalid backup JSON structure.');
+        return;
+      }
+      const res = await restoreMergeFromPayload(orgId, parsed.collections, profile);
+      setMsg(`Merge-Only restore complete: ${res.merged} merged, ${res.skipped} skipped.`);
+      await onRefresh();
+    } catch (err) {
+      setMsg(`Import error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreCloud = async (backupId: string) => {
+    setSaving(true);
+    setMsg('');
+    try {
+      const res = await restoreFromCloudBackup(orgId, backupId, profile);
+      setMsg(`Cloud merge restore complete: ${res.merged} merged, ${res.skipped} skipped.`);
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSeed = async () => {
+    setSaving(true);
+    setMsg('');
+    try {
+      await seedSampleOperationalData(orgId, profile);
+      setMsg('Sample multi-site operational data loaded.');
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openEditSite = (s?: Site) => {
+    if (s) {
+      setSiteForm({
+        id: s.id, code: s.code, name: s.name, region: s.region,
+        managerName: s.managerName || '', managerEmail: s.managerEmail || '',
+        workHoursMonth: s.workHoursMonth || 24000, active: s.active,
+      });
+    } else {
+      setSiteForm({ id: undefined, code: '', name: '', region: '', managerName: '', managerEmail: '', workHoursMonth: 24000, active: true });
+    }
+    setSiteOpen(true);
+  };
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title={t.admin.title}
+        subtitle={t.admin.subtitle}
+        actions={
+          tab === 'sites' ? (
+            <button type="button" onClick={() => openEditSite()} className={primaryBtnCls}>
+              <Plus className="w-4 h-4" />
+              {t.admin.addSite}
+            </button>
+          ) : tab === 'users' ? (
+            <button type="button" onClick={() => setInvOpen(true)} className={primaryBtnCls}>
+              <Plus className="w-4 h-4" />
+              {t.admin.inviteUser}
+            </button>
+          ) : undefined
+        }
+      />
+
+      {organization && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">{organization.name}</span>
+              <span className="text-xs text-slate-400">·</span>
+              <span className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">{t.saas.subActive}</span>
+              <span className="text-xs text-slate-400">·</span>
+              <span className="text-xs font-mono-num text-slate-500">
+                {t.saas.expiresOn}: {organization.subscriptionExpiresAt}
+              </span>
+              <span className="text-xs text-slate-400">·</span>
+              <span className="text-xs font-mono-num text-slate-500">
+                {bundle.sites.length}/{organization.maxSites} {t.admin.tabSites}
+              </span>
+            </div>
+            <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 truncate">
+              {t.saas.dedicatedLink}: {buildOrgLink(organization.slug)}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={async () => {
+                await navigator.clipboard.writeText(buildOrgLink(organization.slug));
+                setCopiedLink(true);
+                setTimeout(() => setCopiedLink(false), 2000);
+              }}
+              className={secondaryBtnCls}
+            >
+              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedLink ? t.saas.copied : t.saas.copyLink}
+            </button>
+            <PWAInstallButton lang={lang} />
+          </div>
+        </div>
+      )}
+
+      {msg && (
+        <div className="px-4 py-3 rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-sm text-teal-900 dark:text-teal-200 flex items-center justify-between gap-3">
+          <span>{msg}</span>
+          <button type="button" onClick={() => setMsg('')} className="text-xs underline shrink-0">{t.close}</button>
+        </div>
+      )}
+
+      <FilterTabs
+        active={tab}
+        onChange={setTab}
+        tabs={[
+          { id: 'users', label: t.admin.tabUsers, count: bundle.users.length },
+          { id: 'sites', label: t.admin.tabSites, count: bundle.sites.length },
+          { id: 'backup', label: t.admin.tabBackup, count: bundle.backups.length },
+          { id: 'activity', label: t.admin.tabActivity, count: bundle.activityLog.length },
+        ]}
+      />
+
+      {tab === 'users' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                    <th className="text-start px-4 py-3">{t.admin.displayName}</th>
+                    <th className="text-start px-3 py-3">{t.admin.userEmail}</th>
+                    <th className="text-start px-3 py-3">{t.admin.role}</th>
+                    <th className="text-start px-3 py-3">{t.admin.assignedSites}</th>
+                    <th className="text-start px-3 py-3">{t.fire.status}</th>
+                    <th className="text-end px-4 py-3">{t.actionsCol}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {bundle.users.map((u) => (
+                    <tr key={u.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">{u.displayName}</div>
+                        <div className="text-xs text-slate-500">{u.jobTitle || '—'}</div>
+                      </td>
+                      <td className="px-3 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-400">{u.email}</td>
+                      <td className="px-3 py-3 text-xs">{u.role === 'admin' ? t.roleAdmin : t.roleSiteManager}</td>
+                      <td className="px-3 py-3 font-mono-num text-xs text-slate-500">{u.role === 'admin' ? t.allSites : u.siteIds.join(', ') || '—'}</td>
+                      <td className={`px-3 py-3 text-xs font-medium ${statusColorClass(u.status)}`}>
+                        {u.status === 'active' ? t.active : u.status === 'pending' ? t.pending : t.suspended}
+                      </td>
+                      <td className="px-4 py-3 text-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditUser(u);
+                            setUserPatch({ displayName: u.displayName, jobTitle: u.jobTitle || '', role: u.role, status: u.status, siteIds: [...u.siteIds] });
+                          }}
+                          className={textActionBtnCls}
+                        >
+                          {t.edit}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {bundle.invitations.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                {t.admin.inviteUser} ({bundle.invitations.length})
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {bundle.invitations.map((inv) => (
+                      <tr key={inv.id}>
+                        <td className="px-4 py-2.5 text-xs font-medium">{inv.displayName}</td>
+                        <td className="px-3 py-2.5 font-mono-num text-xs text-slate-500">{inv.email}</td>
+                        <td className="px-3 py-2.5 text-xs">{inv.role === 'admin' ? t.roleAdmin : t.roleSiteManager}</td>
+                        <td className="px-3 py-2.5 font-mono-num text-xs text-slate-500">{t.admin.expiresAt}: {inv.expiresAt.slice(0, 10)}</td>
+                        <td className="px-3 py-2.5 text-xs">{inv.status}</td>
+                        <td className="px-4 py-2.5 text-end">
+                          {inv.status === 'pending' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await revokeInvitation(orgId, inv, profile);
+                                await onRefresh();
+                              }}
+                              className="text-xs text-red-600 hover:underline"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'sites' && (
+        bundle.sites.length === 0 ? (
+          <EmptyState
+            title={t.dashboard.noSitesTitle}
+            body={t.admin.seedDesc}
+            action={
+              <button type="button" onClick={handleSeed} disabled={saving} className={primaryBtnCls}>
+                {saving ? t.saving : t.loadSampleData}
+              </button>
+            }
+          />
+        ) : (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
+                    <th className="text-start px-4 py-3">{t.dashboard.siteCode}</th>
+                    <th className="text-start px-3 py-3">{t.dashboard.siteName}</th>
+                    <th className="text-start px-3 py-3">{t.dashboard.region}</th>
+                    <th className="text-start px-3 py-3">{t.admin.managerName}</th>
+                    <th className="text-end px-3 py-3">{t.admin.workHoursMonth}</th>
+                    <th className="text-start px-3 py-3">{t.fire.status}</th>
+                    <th className="text-end px-4 py-3">{t.actionsCol}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {bundle.sites.map((s) => (
+                    <tr key={s.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-3 font-mono-num text-xs font-medium">{s.code}</td>
+                      <td className="px-3 py-3 font-medium text-slate-900 dark:text-slate-100">{s.name}</td>
+                      <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-400">{s.region}</td>
+                      <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-400">{s.managerName || '—'}</td>
+                      <td className="px-3 py-3 text-end font-mono-num text-xs">{(s.workHoursMonth || 0).toLocaleString()}</td>
+                      <td className={`px-3 py-3 text-xs font-medium ${s.active ? 'text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}`}>{s.active ? t.active : t.archived}</td>
+                      <td className="px-4 py-3 text-end">
+                        <button type="button" onClick={() => openEditSite(s)} className={textActionBtnCls}>{t.edit}</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )
+      )}
+
+      {tab === 'backup' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{t.admin.backupRulesNote}</p>
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input value={backupLabel} onChange={(e) => setBackupLabel(e.target.value)} className={`${inputCls} max-w-sm`} placeholder={t.admin.backupLabel} />
+              <button type="button" onClick={handleCloudBackup} disabled={saving} className={primaryBtnCls}>
+                <DatabaseBackup className="w-4 h-4" />
+                {t.admin.createCloudBackup}
+              </button>
+              <button type="button" onClick={handleExportJson} className={secondaryBtnCls}>
+                <Download className="w-4 h-4" />
+                {t.admin.exportJsonBackup}
+              </button>
+              <button type="button" onClick={() => fileRef.current?.click()} disabled={saving} className={secondaryBtnCls}>
+                <Upload className="w-4 h-4" />
+                {t.admin.importJsonBackup}
+              </button>
+              <input ref={fileRef} type="file" accept=".json,application/json" onChange={handleImportJson} className="hidden" />
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t.admin.seedTitle}</h3>
+              <p className="text-xs text-slate-500 mt-0.5">{t.admin.seedDesc}</p>
+            </div>
+            <button type="button" onClick={handleSeed} disabled={saving} className={secondaryBtnCls}>
+              {saving ? t.saving : t.loadSampleData}
+            </button>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-300">
+              {t.admin.backupHistory}
+            </div>
+            {bundle.backups.length === 0 ? (
+              <div className="p-6 text-sm text-slate-500">{t.noData}</div>
+            ) : (
+              <table className="w-full text-sm">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {bundle.backups.map((b) => (
+                    <tr key={b.id}>
+                      <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">{b.label}</td>
+                      <td className="px-3 py-3 font-mono-num text-xs text-slate-500">{formatTimestamp(b.createdAt)}</td>
+                      <td className="px-3 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-400">{b.totalDocs} {t.admin.docsCount} · {b.collectionsCount} {t.admin.collectionsCount}</td>
+                      <td className="px-4 py-3 text-end">
+                        <button type="button" disabled={saving} onClick={() => handleRestoreCloud(b.id)} className={textActionBtnCls}>
+                          {t.admin.restoreMerge}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'activity' && (
+        bundle.activityLog.length === 0 ? (
+          <EmptyState title={t.noData} />
+        ) : (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {[...bundle.activityLog]
+                    .sort((a, b) => formatTimestamp(b.createdAt).localeCompare(formatTimestamp(a.createdAt)))
+                    .map((log) => (
+                      <tr key={log.id}>
+                        <td className="px-4 py-2.5 font-mono-num text-xs text-slate-500 whitespace-nowrap">{formatTimestamp(log.createdAt)}</td>
+                        <td className="px-3 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">{log.module}</td>
+                        <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">{log.summary}</td>
+                        <td className="px-4 py-2.5 text-end text-xs text-slate-500 whitespace-nowrap">{log.actorName}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )
+      )}
+
+      {/* Site Modal */}
+      <Modal open={siteOpen} onClose={() => setSiteOpen(false)} title={siteForm.id ? t.edit : t.admin.addSite} size="md">
+        <form onSubmit={handleSaveSite} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Field label={t.dashboard.siteCode} required><input value={siteForm.code} disabled={!!siteForm.id} onChange={(e) => setSiteForm({ ...siteForm, code: e.target.value })} className={inputCls} required /></Field>
+            <Field label={t.dashboard.region} required><input value={siteForm.region} onChange={(e) => setSiteForm({ ...siteForm, region: e.target.value })} className={inputCls} required /></Field>
+          </div>
+          <Field label={t.dashboard.siteName} required><input value={siteForm.name} onChange={(e) => setSiteForm({ ...siteForm, name: e.target.value })} className={inputCls} required /></Field>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Field label={t.admin.managerName}><input value={siteForm.managerName} onChange={(e) => setSiteForm({ ...siteForm, managerName: e.target.value })} className={inputCls} /></Field>
+            <Field label={t.admin.managerEmail}><input type="email" value={siteForm.managerEmail} onChange={(e) => setSiteForm({ ...siteForm, managerEmail: e.target.value })} className={inputCls} /></Field>
+          </div>
+          <Field label={t.admin.workHoursMonth}><input type="number" min={0} value={siteForm.workHoursMonth} onChange={(e) => setSiteForm({ ...siteForm, workHoursMonth: Number(e.target.value) })} className={inputCls} /></Field>
+          <label className="flex items-center gap-2 text-sm cursor-pointer">
+            <input type="checkbox" checked={siteForm.active} onChange={(e) => setSiteForm({ ...siteForm, active: e.target.checked })} className="w-4 h-4 accent-teal-700" />
+            {t.active}
+          </label>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setSiteOpen(false)} className={secondaryBtnCls}>{t.cancel}</button>
+            <button type="submit" disabled={saving} className={primaryBtnCls}>{saving ? t.saving : t.save}</button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Invitation Modal */}
+      <Modal open={invOpen} onClose={() => setInvOpen(false)} title={t.admin.inviteUser} size="md">
+        <form onSubmit={handleCreateInvitation} className="space-y-4">
+          <p className="text-xs text-slate-500">{t.admin.invNote}</p>
+          <Field label={t.admin.userEmail} required><input type="email" value={invForm.email} onChange={(e) => setInvForm({ ...invForm, email: e.target.value })} className={inputCls} required /></Field>
+          <Field label={t.admin.displayName} required><input value={invForm.displayName} onChange={(e) => setInvForm({ ...invForm, displayName: e.target.value })} className={inputCls} required /></Field>
+          <Field label={t.admin.role}>
+            <select value={invForm.role} onChange={(e) => setInvForm({ ...invForm, role: e.target.value as UserRole })} className={inputCls}>
+              <option value="site_manager">{t.roleSiteManager}</option>
+              <option value="admin">{t.roleAdmin}</option>
+            </select>
+          </Field>
+          {invForm.role === 'site_manager' && (
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">{t.admin.assignedSites}</span>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
+                {bundle.sites.map((s) => (
+                  <label key={s.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input type="checkbox" checked={invForm.siteIds.includes(s.id)} onChange={() => setInvForm({ ...invForm, siteIds: toggleSiteInList(invForm.siteIds, s.id) })} className="accent-teal-700" />
+                    {s.code} · {s.name}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setInvOpen(false)} className={secondaryBtnCls}>{t.cancel}</button>
+            <button type="submit" disabled={saving} className={primaryBtnCls}>{saving ? t.saving : t.save}</button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Edit User Modal */}
+      <Modal open={!!editUser} onClose={() => setEditUser(null)} title={`${t.edit} · ${editUser?.email || ''}`} size="md">
+        <form onSubmit={handleSaveUser} className="space-y-4">
+          <Field label={t.admin.displayName} required><input value={userPatch.displayName} onChange={(e) => setUserPatch({ ...userPatch, displayName: e.target.value })} className={inputCls} required /></Field>
+          <Field label={t.admin.jobTitle}><input value={userPatch.jobTitle} onChange={(e) => setUserPatch({ ...userPatch, jobTitle: e.target.value })} className={inputCls} /></Field>
+          <div className="grid grid-cols-2 gap-4">
+            <Field label={t.admin.role}>
+              <select value={userPatch.role} onChange={(e) => setUserPatch({ ...userPatch, role: e.target.value as UserRole })} className={inputCls}>
+                <option value="site_manager">{t.roleSiteManager}</option>
+                <option value="admin">{t.roleAdmin}</option>
+              </select>
+            </Field>
+            <Field label={t.fire.status}>
+              <select value={userPatch.status} onChange={(e) => setUserPatch({ ...userPatch, status: e.target.value as UserStatus })} className={inputCls}>
+                <option value="active">{t.active}</option>
+                <option value="pending">{t.pending}</option>
+                <option value="suspended">{t.suspended}</option>
+              </select>
+            </Field>
+          </div>
+          {userPatch.role === 'site_manager' && (
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">{t.admin.assignedSites}</span>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
+                {bundle.sites.map((s) => (
+                  <label key={s.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input type="checkbox" checked={userPatch.siteIds.includes(s.id)} onChange={() => setUserPatch({ ...userPatch, siteIds: toggleSiteInList(userPatch.siteIds, s.id) })} className="accent-teal-700" />
+                    {s.code} · {s.name}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setEditUser(null)} className={secondaryBtnCls}>{t.cancel}</button>
+            <button type="submit" disabled={saving} className={primaryBtnCls}>{saving ? t.saving : t.save}</button>
+          </div>
+        </form>
+      </Modal>
+    </div>
+  );
+}
