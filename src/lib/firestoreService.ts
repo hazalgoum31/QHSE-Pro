@@ -305,7 +305,7 @@ export async function createSelfServiceOrganization(
   const accessCode = generateAccessCode();
   const metricId = generateDocId('mtr');
   const startsAt = todayIso();
-  const expiresAt = addDaysIso(30, startsAt);
+  const expiresAt = addDaysIso(120, startsAt);
   const maxSites = Math.max(1, Math.min(10, Math.round(Number(input.expectedSites || 5))));
   const orgName = input.name.trim().slice(0, 140);
 
