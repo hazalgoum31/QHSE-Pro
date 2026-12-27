@@ -233,7 +233,55 @@ export default function App() {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
     localStorage.setItem('qhse_lang', lang);
-  }, [lang]);
+
+    const seoByLang: Record<Lang, { title: string; description: string; locale: string }> = {
+      ar: {
+        title: 'QHSE Pro — منصة إدارة الجودة والسلامة والبيئة',
+        description:
+          'منصة سحابية متكاملة لإدارة الجودة والصحة والسلامة والبيئة عبر جميع مواقع مؤسستك بخصوصية تامة. ابدأ تجربتك المجانية لمدة 120 يوماً الآن.',
+        locale: 'ar_AR',
+      },
+      fr: {
+        title: 'QHSE Pro — Plateforme Qualité, Hygiène, Sécurité et Environnement',
+        description:
+          'Plateforme cloud multi-sites pour gérer la qualité, la santé, la sécurité et l’environnement en toute confidentialité. Essai gratuit de 120 jours.',
+        locale: 'fr_FR',
+      },
+      en: {
+        title: 'QHSE Pro — Quality, Health, Safety & Environment Platform',
+        description:
+          'Multi-site cloud platform for quality, health, safety, and environmental management with zero-knowledge privacy. Start your 120-day free trial.',
+        locale: 'en_US',
+      },
+    };
+
+    const meta = seoByLang[lang];
+    document.title = isOwnerRoute ? 'QHSE Pro' : meta.title;
+
+    const setMeta = (attr: 'name' | 'property', key: string, content: string) => {
+      const el = document.querySelector(`meta[${attr}="${key}"]`);
+      if (el) el.setAttribute('content', content);
+    };
+
+    setMeta('name', 'robots', isOwnerRoute ? 'noindex, nofollow' : 'index, follow');
+    setMeta('name', 'description', meta.description);
+    setMeta('property', 'og:title', meta.title);
+    setMeta('property', 'og:description', meta.description);
+    setMeta('property', 'og:locale', meta.locale);
+    setMeta('name', 'twitter:title', meta.title);
+    setMeta('name', 'twitter:description', meta.description);
+
+    if (typeof window !== 'undefined' && !isOwnerRoute) {
+      const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
+      const ogImageUrl = `${window.location.origin}/og-image.jpg`;
+      setMeta('property', 'og:url', canonicalUrl);
+      setMeta('property', 'og:image', ogImageUrl);
+      setMeta('property', 'og:image:secure_url', ogImageUrl);
+      setMeta('name', 'twitter:image', ogImageUrl);
+      const canonical = document.querySelector('link[rel="canonical"]');
+      if (canonical) canonical.setAttribute('href', canonicalUrl);
+    }
+  }, [lang, isOwnerRoute]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
