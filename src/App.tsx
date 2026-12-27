@@ -3,14 +3,17 @@ import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebas
 import {
   Activity,
   AlertTriangle,
-  ArrowLeft,
+  Bell,
   Building2,
+  Check,
   ClipboardCheck,
+  Copy,
   FileBarChart2,
   Flame,
-  Globe,
+  KeyRound,
   LayoutDashboard,
   Leaf,
+  Lock,
   LogOut,
   Menu,
   Moon,
@@ -25,23 +28,28 @@ import {
 } from 'lucide-react';
 import { auth, googleProvider, isQuotaError, testConnection } from './lib/firebase';
 import {
+  buildOrgLink,
+  createSelfServiceOrganization,
   ensureUserProfile,
   getOrgDirectoryEntry,
   loadPlatformData,
+  loadPlatformUpdates,
   loadQhseBundle,
   normalizeSlug,
+  redeemSubscriptionVoucher,
   seedSampleOperationalData,
-  submitOrgRequest,
 } from './lib/firestoreService';
 import { getTranslations } from './lib/i18n';
-import { canAccessModule, isSubscriptionActive } from './lib/rbac';
+import { canAccessModule, getDaysUntilExpiry, isExpiringSoon, isSubscriptionActive } from './lib/rbac';
 import type {
   Lang,
   ModuleId,
   Organization,
   OrgDirectoryEntry,
-  OrgRequest,
+  PlatformUpdate,
   QhseDataBundle,
+  SubscriptionVoucher,
+  TenantMetric,
   ThemeMode,
   UserProfile,
   UserRole,
@@ -91,7 +99,6 @@ const NAV_GROUPS: Array<{
   {
     key: 'overview',
     items: [
-      { id: 'platform_console', icon: Globe },
       { id: 'general_dashboard', icon: LayoutDashboard },
       { id: 'site_dashboard', icon: Building2 },
     ],
@@ -123,8 +130,18 @@ const NAV_GROUPS: Array<{
   },
 ];
 
+function isOwnerPortalUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const path = window.location.pathname.toLowerCase();
+  if (path === '/owner' || path === '/owner/' || path === '/platform-owner' || path === '/platform-owner/') {
+    return true;
+  }
+  const params = new URLSearchParams(window.location.search);
+  return params.get('portal') === 'owner';
+}
+
 function getInitialOrgSlugFromUrl(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined' || isOwnerPortalUrl()) return '';
   const params = new URLSearchParams(window.location.search);
   return normalizeSlug(params.get('org') || '');
 }
@@ -139,27 +156,50 @@ export default function App() {
     return saved === 'dark' ? 'dark' : 'light';
   });
 
-  // Dedicated org link context (/?org=<slug>)
+  // Standalone Platform Owner portal mode (/owner or ?portal=owner)
+  const [isOwnerRoute, setIsOwnerRoute] = useState<boolean>(() => isOwnerPortalUrl());
+
+  // Dedicated org link context (/?org=<slug>) — never active on owner route
   const [urlSlug, setUrlSlug] = useState<string>(() => getInitialOrgSlugFromUrl());
   const [orgEntry, setOrgEntry] = useState<OrgDirectoryEntry | null>(null);
   const [orgLookupDone, setOrgLookupDone] = useState(false);
   const [orgLookupError, setOrgLookupError] = useState('');
   const [orgCodeInput, setOrgCodeInput] = useState('');
 
-  // Prospective organization subscription request modal
-  const [reqOpen, setReqOpen] = useState(false);
-  const [reqSubmitting, setReqSubmitting] = useState(false);
-  const [reqSent, setReqSent] = useState(false);
-  const [reqError, setReqError] = useState('');
-  const [reqForm, setReqForm] = useState({
-    orgName: '',
-    slugWanted: '',
-    contactName: '',
-    adminEmail: '',
-    phone: '',
+  // Self-service onboarding form (after Google sign-in for new org directors)
+  const [onboardForm, setOnboardForm] = useState({
+    name: '',
     country: '',
-    expectedSites: 3,
-    message: '',
+    phone: '',
+    expectedSites: 5,
+    acceptedTerms: false,
+  });
+  const [onboardBusy, setOnboardBusy] = useState(false);
+  const [onboardError, setOnboardError] = useState('');
+
+  // Lock-screen voucher redemption state
+  const [lockVoucher, setLockVoucher] = useState('');
+  const [lockBusy, setLockBusy] = useState(false);
+  const [lockError, setLockError] = useState('');
+
+  // Newly generated / rotated secret credentials modal
+  const [newCreds, setNewCreds] = useState<{
+    title: string;
+    slug: string;
+    accessCode?: string;
+    expiresAt?: string;
+  } | null>(null);
+  const [credsCopied, setCredsCopied] = useState<'link' | 'code' | ''>('');
+
+  // Platform Updates broadcast feed modal
+  const [platformUpdates, setPlatformUpdates] = useState<PlatformUpdate[]>([]);
+  const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [lastSeenUpdateId, setLastSeenUpdateId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('qhse_last_update_id') || '';
+    } catch {
+      return '';
+    }
   });
 
   const [authReady, setAuthReady] = useState(false);
@@ -171,9 +211,9 @@ export default function App() {
   const [activeOrg, setActiveOrg] = useState<Organization | null>(null);
   const [authError, setAuthError] = useState('');
 
-  // Platform Owner SaaS state
-  const [platformOrgs, setPlatformOrgs] = useState<Organization[]>([]);
-  const [platformRequests, setPlatformRequests] = useState<OrgRequest[]>([]);
+  // Platform Owner zero-knowledge state (NO org names, emails, or links!)
+  const [platformMetrics, setPlatformMetrics] = useState<TenantMetric[]>([]);
+  const [platformVouchers, setPlatformVouchers] = useState<SubscriptionVoucher[]>([]);
 
   const [bundle, setBundle] = useState<QhseDataBundle>(EMPTY_BUNDLE);
   const [dataLoading, setDataLoading] = useState(false);
@@ -204,11 +244,11 @@ export default function App() {
     testConnection();
   }, []);
 
-  // Resolve ?org=<slug> directory entry (public-safe, zero PII)
+  // Resolve ?org=<slug> directory entry (skipped completely on independent owner portal)
   useEffect(() => {
     let active = true;
     const resolve = async () => {
-      if (!urlSlug) {
+      if (isOwnerRoute || !urlSlug) {
         setOrgEntry(null);
         setOrgLookupError('');
         setOrgLookupDone(true);
@@ -231,15 +271,16 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [urlSlug, t.saas.orgNotFound]);
+  }, [isOwnerRoute, urlSlug, t.saas.orgNotFound]);
 
   const refreshPlatform = useCallback(async () => {
     setDataLoading(true);
     setDataError('');
     try {
       const data = await loadPlatformData();
-      setPlatformOrgs(data.organizations);
-      setPlatformRequests(data.orgRequests);
+      setPlatformMetrics(data.metrics);
+      setPlatformVouchers(data.vouchers);
+      setPlatformUpdates(data.updates);
     } catch (err) {
       setDataError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -285,8 +326,9 @@ export default function App() {
         setIsPlatformOwner(false);
         setUserOrg(null);
         setActiveOrg(null);
-        setPlatformOrgs([]);
-        setPlatformRequests([]);
+        setPlatformMetrics([]);
+        setPlatformVouchers([]);
+        setPlatformUpdates([]);
         setBundle(EMPTY_BUNDLE);
         setAuthReady(true);
         return;
@@ -300,19 +342,35 @@ export default function App() {
 
         if (res.isPlatformOwner) {
           setActiveOrg(null);
+          setOrgEntry(null);
+          setUrlSlug('');
+          setIsOwnerRoute(true);
+          if (typeof window !== 'undefined') {
+            const p = window.location.pathname.toLowerCase();
+            if (p === '/owner' || p === '/owner/' || p === '/platform-owner' || p === '/platform-owner/') {
+              if (window.location.search) {
+                window.history.replaceState({}, '', window.location.pathname);
+              }
+            } else {
+              window.history.replaceState({}, '', '/?portal=owner');
+            }
+          }
           setActiveModule('platform_console');
           await refreshPlatform();
-        } else if (res.organization) {
-          setActiveOrg(res.organization);
-          if (!res.isAdmin && res.profile.status === 'active') {
-            setActiveModule('site_dashboard');
-            setSelectedSiteId(res.profile.siteIds[0] || 'all');
-          } else {
-            setActiveModule('general_dashboard');
-          }
-          if (res.isAdmin || res.profile.status === 'active') {
-            if (isSubscriptionActive(res.organization)) {
-              await refreshData(res.organization.id, res.isAdmin, res.profile.siteIds);
+        } else if (!isOwnerRoute) {
+          void loadPlatformUpdates().then(setPlatformUpdates);
+          if (res.organization) {
+            setActiveOrg(res.organization);
+            if (!res.isAdmin && res.profile.status === 'active') {
+              setActiveModule('site_dashboard');
+              setSelectedSiteId(res.profile.siteIds[0] || 'all');
+            } else {
+              setActiveModule('general_dashboard');
+            }
+            if (res.isAdmin || res.profile.status === 'active') {
+              if (isSubscriptionActive(res.organization)) {
+                await refreshData(res.organization.id, res.isAdmin, res.profile.siteIds);
+              }
             }
           }
         }
@@ -322,7 +380,7 @@ export default function App() {
         setAuthReady(true);
       }
     },
-    [refreshData, refreshPlatform]
+    [refreshData, refreshPlatform, isOwnerRoute]
   );
 
   useEffect(() => {
@@ -351,33 +409,118 @@ export default function App() {
     setOrgLookupError('');
   };
 
-  const handleSubmitOrgRequest = async (e: React.FormEvent) => {
+  const handleOrgUpdated = (updated: Organization) => {
+    setUserOrg(updated);
+    setActiveOrg(updated);
+    const nextUrl = `${window.location.pathname}?org=${encodeURIComponent(updated.slug)}`;
+    window.history.replaceState({}, '', nextUrl);
+    setUrlSlug(updated.slug);
+  };
+
+  const handleSelfServiceCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    setReqError('');
-    setReqSubmitting(true);
+    if (!onboardForm.name.trim() || !onboardForm.acceptedTerms) return;
+    setOnboardBusy(true);
+    setOnboardError('');
     try {
-      await submitOrgRequest(reqForm);
-      setReqSent(true);
+      const res = await createSelfServiceOrganization(
+        {
+          name: onboardForm.name,
+          country: onboardForm.country,
+          phone: onboardForm.phone,
+          expectedSites: onboardForm.expectedSites,
+        },
+        profile
+      );
+      setProfile(res.profile);
+      setIsAdmin(true);
+      setUserOrg(res.organization);
+      setActiveOrg(res.organization);
+      setActiveModule('general_dashboard');
+      const nextUrl = `${window.location.pathname}?org=${encodeURIComponent(res.organization.slug)}`;
+      window.history.replaceState({}, '', nextUrl);
+      setUrlSlug(res.organization.slug);
+      setNewCreds({
+        title: t.saas.secretCredentialsTitle,
+        slug: res.organization.slug,
+        accessCode: res.organization.accessCode,
+        expiresAt: res.organization.subscriptionExpiresAt,
+      });
+      await refreshData(res.organization.id, true, []);
     } catch (err) {
-      setReqError(err instanceof Error ? err.message : String(err));
+      setOnboardError(err instanceof Error ? err.message : String(err));
     } finally {
-      setReqSubmitting(false);
+      setOnboardBusy(false);
     }
   };
 
-  const handleOpenTenantWorkspace = async (org: Organization) => {
-    setActiveOrg(org);
-    setSelectedSiteId('all');
-    setActiveModule('general_dashboard');
-    await refreshData(org.id, true, []);
+  const handleLockRedeem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!userOrg || !lockVoucher.trim()) return;
+    setLockBusy(true);
+    setLockError('');
+    try {
+      const res = await redeemSubscriptionVoucher(userOrg, lockVoucher);
+      const updated: Organization = {
+        ...userOrg,
+        slug: res.newSlug,
+        accessCode: res.newAccessCode,
+        subscriptionExpiresAt: res.newExpiry,
+        plan: res.plan,
+        maxSites: res.maxSites,
+        annualPriceUsd: res.annualPriceUsd,
+        subscriptionStatus: 'active',
+        metricId: res.metricId,
+      };
+      setLockVoucher('');
+      handleOrgUpdated(updated);
+      setNewCreds({
+        title: t.saas.voucherSuccessTitle,
+        slug: res.newSlug,
+        accessCode: res.newAccessCode,
+        expiresAt: res.newExpiry,
+      });
+      await refreshData(updated.id, true, []);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : String(err);
+      if (code === 'VOUCHER_NOT_FOUND') setLockError(t.saas.voucherNotFound);
+      else if (code === 'VOUCHER_ALREADY_USED') setLockError(t.saas.voucherAlreadyUsed);
+      else if (code === 'INVALID_VOUCHER') setLockError(t.saas.voucherInvalid);
+      else setLockError(code);
+    } finally {
+      setLockBusy(false);
+    }
   };
 
-  const handleBackToPlatform = () => {
-    setActiveOrg(null);
-    setBundle(EMPTY_BUNDLE);
-    setActiveModule('platform_console');
-    void refreshPlatform();
+  const handleOpenUpdates = () => {
+    setUpdatesOpen(true);
+    if (platformUpdates.length > 0) {
+      const latestId = platformUpdates[0].id;
+      setLastSeenUpdateId(latestId);
+      try {
+        localStorage.setItem('qhse_last_update_id', latestId);
+      } catch {
+        // ignore storage errors
+      }
+    }
   };
+
+  const copyNewCred = async (field: 'link' | 'code', val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCredsCopied(field);
+      setTimeout(() => setCredsCopied(''), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const unreadUpdatesCount =
+    platformUpdates.length > 0 && platformUpdates[0].id !== lastSeenUpdateId
+      ? platformUpdates.findIndex((u) => u.id === lastSeenUpdateId) === -1
+        ? platformUpdates.length
+        : platformUpdates.findIndex((u) => u.id === lastSeenUpdateId)
+      : 0;
 
   const handleSignIn = async () => {
     setAuthError('');
@@ -434,7 +577,64 @@ export default function App() {
     );
   }
 
-  // Signed-out Screen (SaaS Landing OR Branded Org Portal /?org=<slug>)
+  // Independent Platform Owner Portal — Signed-Out Screen (no install button, no org links)
+  if (!firebaseUser && isOwnerRoute) {
+    return (
+      <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+        <header className="flex items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Lock className="w-5 h-5 text-teal-700 dark:text-teal-400 shrink-0" />
+            <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
+              {t.saas.ownerPortalTitle}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <LangSwitcher />
+            <button
+              type="button"
+              onClick={() => setTheme(dark ? 'light' : 'dark')}
+              aria-label={dark ? t.lightMode : t.darkMode}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 space-y-6">
+            <div className="space-y-2">
+              <div className="w-10 h-10 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-900 flex items-center justify-center text-teal-700 dark:text-teal-400">
+                <Lock className="w-5 h-5" />
+              </div>
+              <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+                {t.saas.ownerPortalTitle}
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                {t.saas.ownerPortalSubtitle}
+              </p>
+            </div>
+
+            {authError && (
+              <p className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                {authError}
+              </p>
+            )}
+
+            <button type="button" onClick={handleSignIn} className={`${primaryBtnCls} w-full py-2.5`}>
+              {t.signInWithGoogle}
+            </button>
+
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 leading-relaxed">
+              {t.saas.confidentialOwnerNote}
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // Signed-out Screen (Tenant SaaS Landing OR Branded Org Portal /?org=<slug>)
   if (!firebaseUser) {
     return (
       <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -488,17 +688,10 @@ export default function App() {
                   <div>06 · {t.nav.environment}</div>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setReqSent(false);
-                      setReqError('');
-                      setReqOpen(true);
-                    }}
-                    className={secondaryBtnCls}
-                  >
-                    {t.saas.requestWorkspace}
-                  </button>
+                  <div className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-400">
+                    <Lock className="w-3.5 h-3.5" />
+                    {t.saas.confidentialBadge}
+                  </div>
                   <PWAInstallButton lang={lang} variant="ghost" />
                 </div>
               </div>
@@ -567,124 +760,29 @@ export default function App() {
           </div>
         </main>
 
-        {/* Request Organization Workspace Modal */}
-        <Modal open={reqOpen} onClose={() => setReqOpen(false)} title={t.saas.requestTitle} size="lg">
-          {reqSent ? (
-            <div className="space-y-4 py-2">
-              <h3 className="text-base font-semibold text-emerald-700 dark:text-emerald-400">
-                {t.saas.requestSentTitle}
-              </h3>
-              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                {t.saas.requestSentBody}
-              </p>
-              <div className="flex justify-end">
-                <button type="button" onClick={() => setReqOpen(false)} className={primaryBtnCls}>
-                  {t.close}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <form onSubmit={handleSubmitOrgRequest} className="space-y-4">
-              <p className="text-xs text-slate-500 dark:text-slate-400">{t.saas.requestSubtitle}</p>
-              {reqError && (
-                <div className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
-                  {reqError}
-                </div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <Field label={t.saas.orgName} required>
-                  <input
-                    value={reqForm.orgName}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setReqForm((f) => ({ ...f, orgName: val, slugWanted: f.slugWanted || normalizeSlug(val) }));
-                    }}
-                    className={inputCls}
-                    required
-                  />
-                </Field>
-                <Field label={t.saas.slugWanted} required>
-                  <input
-                    value={reqForm.slugWanted}
-                    onChange={(e) => setReqForm({ ...reqForm, slugWanted: normalizeSlug(e.target.value) })}
-                    placeholder="acme-hse"
-                    className={`${inputCls} font-mono-num`}
-                    required
-                  />
-                </Field>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <Field label={t.saas.contactName} required>
-                  <input
-                    value={reqForm.contactName}
-                    onChange={(e) => setReqForm({ ...reqForm, contactName: e.target.value })}
-                    className={inputCls}
-                    required
-                  />
-                </Field>
-                <Field label={t.saas.adminEmail} required>
-                  <input
-                    type="email"
-                    value={reqForm.adminEmail}
-                    onChange={(e) => setReqForm({ ...reqForm, adminEmail: e.target.value })}
-                    className={inputCls}
-                    required
-                  />
-                </Field>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <Field label={t.saas.phone}>
-                  <input value={reqForm.phone} onChange={(e) => setReqForm({ ...reqForm, phone: e.target.value })} className={inputCls} />
-                </Field>
-                <Field label={t.saas.country}>
-                  <input value={reqForm.country} onChange={(e) => setReqForm({ ...reqForm, country: e.target.value })} className={inputCls} />
-                </Field>
-                <Field label={t.saas.expectedSites} required>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={reqForm.expectedSites}
-                    onChange={(e) => setReqForm({ ...reqForm, expectedSites: Number(e.target.value) })}
-                    className={inputCls}
-                    required
-                  />
-                </Field>
-              </div>
-              <Field label={t.saas.message}>
-                <textarea
-                  rows={3}
-                  value={reqForm.message}
-                  onChange={(e) => setReqForm({ ...reqForm, message: e.target.value })}
-                  className={inputCls}
-                />
-              </Field>
-              <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setReqOpen(false)} className={secondaryBtnCls}>{t.cancel}</button>
-                <button type="submit" disabled={reqSubmitting} className={primaryBtnCls}>
-                  {reqSubmitting ? t.saving : t.saas.submitRequest}
-                </button>
-              </div>
-            </form>
-          )}
-        </Modal>
       </div>
     );
   }
 
-  // Unassigned user gate (signed in without dedicated org link)
-  if (!isPlatformOwner && (!profile?.orgId || profile.orgId === 'unassigned')) {
+  // Strict Access Denied Gate for Independent Platform Owner Portal
+  if (isOwnerRoute && !isPlatformOwner) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-5">
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-slate-900 dark:text-slate-100">
+        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/70 rounded-2xl p-8 space-y-5">
           <div className="flex items-center justify-between">
-            <span className="text-lg font-bold text-slate-900 dark:text-slate-50">{t.brand}</span>
+            <div className="inline-flex items-center gap-2 text-red-700 dark:text-red-400 font-semibold text-sm">
+              <ShieldAlert className="w-5 h-5" />
+              <span>{t.saas.ownerAccessDeniedTitle}</span>
+            </div>
             <LangSwitcher />
           </div>
-          <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-50">{t.saas.unassignedTitle}</h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{t.saas.unassignedBody}</p>
-          <div className="text-xs font-mono-num text-slate-500">{profile?.email || firebaseUser.email}</div>
-          <div className="flex flex-wrap gap-2 pt-2">
+          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+            {t.saas.ownerAccessDeniedBody}
+          </p>
+          <div className="text-xs font-mono-num text-slate-500">
+            {profile?.email || firebaseUser.email}
+          </div>
+          <div className="pt-2">
             <button type="button" onClick={handleSignOut} className={secondaryBtnCls}>
               <LogOut className="w-4 h-4" />
               {t.signOut}
@@ -695,11 +793,201 @@ export default function App() {
     );
   }
 
-  // Subscription expired or suspended gate (for tenant members only)
+  // Independent Standalone Shell for Verified Platform Owner (NO sidebar, NO install button, NO org links)
+  if (isPlatformOwner) {
+    return (
+      <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <Lock className="w-5 h-5 text-teal-700 dark:text-teal-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-slate-900 dark:text-slate-50 truncate">
+                {t.saas.ownerPortalTitle}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {t.saas.rolePlatformOwner} · {profile?.email || firebaseUser.email}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void refreshPlatform()}
+              aria-label={t.refresh}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${dataLoading ? 'animate-spin' : ''}`} />
+            </button>
+            <LangSwitcher />
+            <button
+              type="button"
+              onClick={() => setTheme(dark ? 'light' : 'dark')}
+              aria-label={dark ? t.lightMode : t.darkMode}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className={`${secondaryBtnCls} px-3 py-1.5`}
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{t.signOut}</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1280px] w-full mx-auto">
+          {dataError && (
+            <div className="mb-5 px-4 py-3 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-sm text-red-800 dark:text-red-300">
+              {dataError}
+            </div>
+          )}
+          <PlatformConsole
+            metrics={platformMetrics}
+            vouchers={platformVouchers}
+            updates={platformUpdates}
+            lang={lang}
+            dark={dark}
+            onRefresh={refreshPlatform}
+          />
+        </main>
+      </div>
+    );
+  }
+
+  // Self-Service Onboarding with Mandatory Terms & Privacy Policy (new Gmail accounts)
+  if (!isPlatformOwner && (!profile?.orgId || profile.orgId === 'unassigned')) {
+    return (
+      <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+        <OfflineIndicator lang={lang} />
+        <header className="flex items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+          <div className="flex items-center gap-2.5">
+            <img src="/icon.svg" alt="QHSE Pro" className="w-7 h-7 rounded-lg" />
+            <span className="text-lg font-bold tracking-tight">{t.brand}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <LangSwitcher />
+            <button type="button" onClick={handleSignOut} className={secondaryBtnCls}>
+              <LogOut className="w-3.5 h-3.5" />
+              {t.signOut}
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <form
+            onSubmit={handleSelfServiceCreate}
+            className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 space-y-5"
+          >
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-400">
+                <Lock className="w-3.5 h-3.5" />
+                {t.saas.confidentialBadge}
+              </div>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
+                {t.saas.onboardingTitle}
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                {t.saas.onboardingSubtitle}
+              </p>
+              <div className="text-xs font-mono-num text-slate-500 pt-1">
+                {profile?.email || firebaseUser.email}
+              </div>
+            </div>
+
+            {onboardError && (
+              <div className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                {onboardError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Field label={t.saas.orgName} required>
+                <input
+                  value={onboardForm.name}
+                  onChange={(e) => setOnboardForm({ ...onboardForm, name: e.target.value })}
+                  className={inputCls}
+                  required
+                />
+              </Field>
+              <Field label={t.saas.country}>
+                <input
+                  value={onboardForm.country}
+                  onChange={(e) => setOnboardForm({ ...onboardForm, country: e.target.value })}
+                  className={inputCls}
+                />
+              </Field>
+              <Field label={t.saas.phone}>
+                <input
+                  value={onboardForm.phone}
+                  onChange={(e) => setOnboardForm({ ...onboardForm, phone: e.target.value })}
+                  className={inputCls}
+                />
+              </Field>
+              <Field label={t.saas.expectedSites}>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={onboardForm.expectedSites}
+                  onChange={(e) => setOnboardForm({ ...onboardForm, expectedSites: Number(e.target.value) })}
+                  className={inputCls}
+                />
+              </Field>
+            </div>
+
+            {/* Terms of Use & Privacy Policy */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                {t.saas.termsTitle}
+              </div>
+              <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                <p>{t.saas.termsP1}</p>
+                <p>{t.saas.termsP2}</p>
+                <p>{t.saas.termsP3}</p>
+                <p>{t.saas.termsP4}</p>
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={onboardForm.acceptedTerms}
+                onChange={(e) => setOnboardForm({ ...onboardForm, acceptedTerms: e.target.checked })}
+                className="w-4 h-4 mt-0.5 accent-teal-700 shrink-0"
+                required
+              />
+              <span>{t.saas.termsAcceptLabel}</span>
+            </label>
+
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2">
+              <p className="text-[11px] text-slate-500 max-w-sm leading-relaxed">
+                {t.saas.emailDeliveryNote}
+              </p>
+              <button
+                type="submit"
+                disabled={onboardBusy || !onboardForm.acceptedTerms || !onboardForm.name.trim()}
+                className={`${primaryBtnCls} py-2.5 px-5`}
+              >
+                <Lock className="w-4 h-4" />
+                {onboardBusy ? t.saving : t.saas.createWorkspaceBtn}
+              </button>
+            </div>
+          </form>
+        </main>
+      </div>
+    );
+  }
+
+  // Automatic Expiry / Suspended Gate (with direct anonymous voucher renewal + link rotation for org admin)
   if (!isPlatformOwner && userOrg && !isSubscriptionActive(userOrg)) {
+    const canRedeemHere = isAdmin || userOrg.adminEmail.toLowerCase() === (firebaseUser.email || '').toLowerCase();
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-5">
+        <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-5">
           <div className="flex items-center justify-between">
             <span className="text-lg font-bold text-slate-900 dark:text-slate-50">{userOrg.name}</span>
             <LangSwitcher />
@@ -709,8 +997,35 @@ export default function App() {
           <div className="text-xs font-mono-num text-slate-500">
             {t.saas.expiresOn}: {userOrg.subscriptionExpiresAt} · {userOrg.subscriptionStatus}
           </div>
+
+          {canRedeemHere ? (
+            <form onSubmit={handleLockRedeem} className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                {t.saas.voucherRedeemTitle}
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">{t.saas.expiredAdminHint}</p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  value={lockVoucher}
+                  onChange={(e) => setLockVoucher(e.target.value.toUpperCase())}
+                  placeholder={t.saas.voucherPlaceholder}
+                  className={`${inputCls} font-mono-num text-xs`}
+                />
+                <button type="submit" disabled={lockBusy || !lockVoucher.trim()} className={primaryBtnCls}>
+                  {lockBusy ? t.saving : t.saas.redeemBtn}
+                </button>
+              </div>
+              {lockError && <p className="text-xs text-red-700 dark:text-red-400">{lockError}</p>}
+            </form>
+          ) : (
+            <p className="text-xs text-slate-500 pt-2 border-t border-slate-200 dark:border-slate-800">
+              {t.saas.expiredMemberHint}
+            </p>
+          )}
+
           <div className="flex gap-2 pt-2">
-            <button type="button" onClick={() => void hydrateUser(firebaseUser, userOrg.id)} className={primaryBtnCls}>
+            <button type="button" onClick={() => void hydrateUser(firebaseUser, userOrg.id)} className={secondaryBtnCls}>
               <RefreshCw className="w-4 h-4" />
               {t.refreshStatus}
             </button>
@@ -786,25 +1101,12 @@ export default function App() {
         </button>
       </div>
 
-      {isPlatformOwner && activeOrg && (
-        <div className="px-3 pt-3">
-          <button
-            type="button"
-            onClick={handleBackToPlatform}
-            className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/50 cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{t.saas.backToPlatform}</span>
-          </button>
-        </div>
-      )}
-
       <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
         {NAV_GROUPS.map((group) => {
           const visibleItems = group.items.filter((item) => {
             if (inPlatformMode) return item.id === 'platform_console';
-            if (item.id === 'platform_console') return isPlatformOwner;
-            return canAccessModule(role, item.id, isPlatformOwner);
+            if (item.id === 'platform_console') return false;
+            return canAccessModule(role, item.id, false);
           });
           if (visibleItems.length === 0) return null;
           return (
@@ -820,11 +1122,7 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => {
-                      if (item.id === 'platform_console') {
-                        handleBackToPlatform();
-                      } else {
-                        setActiveModule(item.id);
-                      }
+                      setActiveModule(item.id);
                       setDrawerOpen(false);
                     }}
                     className={`w-full flex items-center gap-3 px-3 py-2 text-sm rounded-lg transition-colors whitespace-nowrap shrink-0 text-start cursor-pointer ${
@@ -914,6 +1212,19 @@ export default function App() {
             <PWAInstallButton lang={lang} compact />
             <button
               type="button"
+              onClick={handleOpenUpdates}
+              aria-label={t.saas.updatesFeedTitle}
+              className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadUpdatesCount > 0 && (
+                <span className="absolute -top-1 -end-1 min-w-[16px] h-4 px-1 rounded-full bg-teal-700 text-white text-[10px] font-bold flex items-center justify-center font-mono-num">
+                  {unreadUpdatesCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => void (inPlatformMode ? refreshPlatform() : refreshData())}
               aria-label={t.refresh}
               className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
@@ -933,6 +1244,26 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+          {!inPlatformMode && activeOrg && isExpiringSoon(activeOrg, 30) && (
+            <div className="mb-5 px-4 py-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="text-xs text-amber-900 dark:text-amber-200 space-y-0.5">
+                <div className="font-semibold">
+                  {t.saas.expiresOn}: <span className="font-mono-num">{activeOrg.subscriptionExpiresAt}</span> · {Math.max(0, getDaysUntilExpiry(activeOrg.subscriptionExpiresAt))} {t.saas.daysLeft}
+                </div>
+                <p>{t.saas.expiringBanner}</p>
+              </div>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setActiveModule('admin_portal')}
+                  className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {t.saas.renewNowBtn}
+                </button>
+              )}
+            </div>
+          )}
+
           {dataError && (
             <div className="mb-5 px-4 py-3 rounded-lg border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-sm text-red-800 dark:text-red-300">
               {dataError}
@@ -941,11 +1272,12 @@ export default function App() {
 
           {effectiveModule === 'platform_console' && isPlatformOwner && (
             <PlatformConsole
-              organizations={platformOrgs}
-              orgRequests={platformRequests}
+              metrics={platformMetrics}
+              vouchers={platformVouchers}
+              updates={platformUpdates}
               lang={lang}
+              dark={dark}
               onRefresh={refreshPlatform}
-              onOpenWorkspace={handleOpenTenantWorkspace}
             />
           )}
           {effectiveModule === 'general_dashboard' && activeOrgId && (
@@ -992,10 +1324,118 @@ export default function App() {
             <ReportsModule bundle={bundle} siteId={selectedSiteId} lang={lang} />
           )}
           {effectiveModule === 'admin_portal' && activeOrgId && (
-            <AdminPortal orgId={activeOrgId} organization={activeOrg || userOrg} bundle={bundle} lang={lang} profile={profile} onRefresh={() => refreshData()} />
+            <AdminPortal
+              orgId={activeOrgId}
+              organization={activeOrg || userOrg}
+              bundle={bundle}
+              lang={lang}
+              profile={profile}
+              onRefresh={() => refreshData()}
+              onOrgUpdated={handleOrgUpdated}
+              onShowNewCredentials={setNewCreds}
+            />
           )}
         </main>
       </div>
+
+      {/* Automatic Platform Updates Feed Modal */}
+      <Modal
+        open={updatesOpen}
+        onClose={() => setUpdatesOpen(false)}
+        title={t.saas.updatesFeedTitle}
+        size="lg"
+      >
+        {platformUpdates.length === 0 ? (
+          <p className="text-sm text-slate-500 py-4">{t.saas.updatesFeedEmpty}</p>
+        ) : (
+          <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[60vh] overflow-y-auto">
+            {platformUpdates.map((upd) => (
+              <div key={upd.id} className="py-3.5 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-mono-num font-semibold text-teal-700 dark:text-teal-400">v{upd.version}</span>
+                  <span className="text-slate-300 dark:text-slate-700">·</span>
+                  <span className="text-slate-500">
+                    {upd.category === 'feature'
+                      ? t.saas.catFeature
+                      : upd.category === 'security'
+                        ? t.saas.catSecurity
+                        : upd.category === 'compliance'
+                          ? t.saas.catCompliance
+                          : t.saas.catMaintenance}
+                  </span>
+                  <span className="text-slate-300 dark:text-slate-700">·</span>
+                  <span className="font-mono-num text-slate-500">{upd.publishedAt}</span>
+                </div>
+                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{upd.title}</h4>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed whitespace-pre-line">{upd.summary}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+
+      {/* Newly Generated / Rotated Secret Link & Code Modal */}
+      <Modal
+        open={!!newCreds}
+        onClose={() => setNewCreds(null)}
+        title={newCreds?.title || t.saas.secretCredentialsTitle}
+        size="md"
+      >
+        {newCreds && (
+          <div className="space-y-4">
+            <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg px-3 py-2.5 leading-relaxed">
+              {t.saas.secretCredentialsWarning}
+            </p>
+            {newCreds.expiresAt && (
+              <div className="text-xs font-mono-num text-slate-600 dark:text-slate-400">
+                {t.saas.expiresOn}: {newCreds.expiresAt}
+              </div>
+            )}
+            <div className="space-y-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-slate-500">{t.saas.secretLinkLabel}</div>
+                  <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 break-all mt-0.5">
+                    {buildOrgLink(newCreds.slug)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void copyNewCred('link', buildOrgLink(newCreds.slug))}
+                  className={secondaryBtnCls}
+                >
+                  {credsCopied === 'link' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {credsCopied === 'link' ? t.saas.copied : t.saas.copyLink}
+                </button>
+              </div>
+              {newCreds.accessCode && (
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-slate-500">{t.saas.secretCodeLabel}</div>
+                    <div className="text-xs font-mono-num text-slate-900 dark:text-slate-100 break-all mt-0.5">
+                      {newCreds.accessCode}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyNewCred('code', newCreds.accessCode || '')}
+                    className={secondaryBtnCls}
+                  >
+                    {credsCopied === 'code' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {credsCopied === 'code' ? t.saas.copied : t.saas.copyCode}
+                  </button>
+                </div>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500 leading-relaxed">{t.saas.emailDeliveryNote}</p>
+            <div className="flex justify-end">
+              <button type="button" onClick={() => setNewCreds(null)} className={primaryBtnCls}>
+                {t.close}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

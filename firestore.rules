@@ -32,6 +32,8 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    // Platform Owner ONLY manages anonymous metrics, vouchers, and broadcast updates.
+    // Platform Owner has ZERO read/write access to tenant org links, names, emails, or operational data!
     function isPlatformOwner() {
       return isVerified() && (
         request.auth.token.email == 'hamouda14250@gmail.com' ||
@@ -52,20 +54,16 @@ service cloud.firestore {
     }
 
     function isOrgMember(orgId) {
-      return isPlatformOwner() || (
-        hasActiveProfile() &&
+      return hasActiveProfile() &&
         orgId is string &&
-        myProfile().orgId == orgId
-      );
+        myProfile().orgId == orgId;
     }
 
     function isOrgAdmin(orgId) {
-      return isPlatformOwner() || (
-        hasActiveProfile() &&
+      return hasActiveProfile() &&
         orgId is string &&
         myProfile().orgId == orgId &&
-        myProfile().role == 'admin'
-      );
+        myProfile().role == 'admin';
     }
 
     function hasOrgSiteAccess(orgId, siteId) {
@@ -104,12 +102,15 @@ service cloud.firestore {
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'name', 'slug', 'adminEmail', 'country', 'phone', 'plan', 'subscriptionStatus',
-          'subscriptionStartsAt', 'subscriptionExpiresAt', 'maxSites', 'annualPriceUsd',
+          'name', 'slug', 'accessCode', 'metricId', 'adminEmail', 'country', 'phone',
+          'plan', 'subscriptionStatus', 'subscriptionStartsAt', 'subscriptionExpiresAt',
+          'maxSites', 'annualPriceUsd', 'termsAcceptedAt', 'termsVersion', 'lastVoucherCode',
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && isStr(data.name, 2, 140)
         && isValidSlug(data.slug)
+        && isOptStr(data, 'accessCode', 64)
+        && isOptStr(data, 'metricId', 128)
         && isStr(data.adminEmail, 3, 160)
         && isOptStr(data, 'country', 80)
         && isOptStr(data, 'phone', 40)
@@ -119,6 +120,9 @@ service cloud.firestore {
         && isStr(data.subscriptionExpiresAt, 8, 30)
         && data.maxSites is int && data.maxSites >= 1 && data.maxSites <= 500
         && isOptNum(data, 'annualPriceUsd')
+        && (!('termsAcceptedAt' in data) || data.termsAcceptedAt is timestamp)
+        && isOptStr(data, 'termsVersion', 30)
+        && isOptStr(data, 'lastVoucherCode', 64)
         && isValidId(data.ownerId)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -132,6 +136,43 @@ service cloud.firestore {
         && isValidSlug(data.slug)
         && data.active is bool
         && data.updatedAt is timestamp;
+    }
+
+    // Strictly anonymous metrics — zero PII, zero orgName, zero email, zero slug, zero orgId
+    function isValidTenantMetric(data) {
+      return data.keys().hasAll(['plan', 'subscriptionStatus', 'expiresAt', 'maxSites', 'annualPriceUsd', 'updatedAt'])
+        && data.keys().hasOnly(['plan', 'subscriptionStatus', 'expiresAt', 'maxSites', 'annualPriceUsd', 'updatedAt'])
+        && data.plan in ['trial', 'annual', 'enterprise']
+        && data.subscriptionStatus in ['active', 'trial', 'expired', 'suspended']
+        && isStr(data.expiresAt, 8, 30)
+        && data.maxSites is int && data.maxSites >= 1 && data.maxSites <= 500
+        && data.annualPriceUsd is number && data.annualPriceUsd >= 0
+        && data.updatedAt is timestamp;
+    }
+
+    // Anonymous one-time activation vouchers — zero org identity
+    function isValidVoucher(data) {
+      return data.keys().hasAll(['plan', 'maxSites', 'durationDays', 'annualPriceUsd', 'status', 'createdAt'])
+        && data.keys().hasOnly(['plan', 'maxSites', 'durationDays', 'annualPriceUsd', 'status', 'createdAt', 'redeemedAt'])
+        && data.plan in ['trial', 'annual', 'enterprise']
+        && data.maxSites is int && data.maxSites >= 1 && data.maxSites <= 500
+        && data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 1825
+        && data.annualPriceUsd is number && data.annualPriceUsd >= 0
+        && data.status in ['available', 'redeemed']
+        && data.createdAt is timestamp
+        && (!('redeemedAt' in data) || data.redeemedAt is timestamp);
+    }
+
+    function isValidPlatformUpdate(data) {
+      return data.keys().hasAll(['version', 'title', 'summary', 'category', 'publishedAt', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['version', 'title', 'summary', 'category', 'publishedAt', 'ownerId', 'createdAt'])
+        && isStr(data.version, 1, 30)
+        && isStr(data.title, 2, 160)
+        && isStr(data.summary, 2, 800)
+        && data.category in ['feature', 'security', 'compliance', 'maintenance']
+        && isStr(data.publishedAt, 8, 30)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
     }
 
     function isValidOrgRequest(data) {
@@ -529,83 +570,147 @@ service cloud.firestore {
 
     // ---- Collection Match Rules ----
 
+    // Zero-knowledge: Platform Owner CANNOT list or read organizations, names, emails, or secret links!
     match /organizations/{orgId} {
-      allow get: if isValidId(orgId) && (
-        isPlatformOwner() ||
+      allow get: if isValidId(orgId) && isVerified() && (
         (profileExists() && myProfile().orgId == orgId) ||
-        (isVerified() && existing().adminEmail == request.auth.token.email)
+        existing().adminEmail == request.auth.token.email
       );
-      allow list: if isPlatformOwner();
-      allow create: if isValidId(orgId) && isPlatformOwner() && isValidOrganization(incoming())
+      allow list: if false;
+      allow create: if isValidId(orgId) && isVerified() && isValidOrganization(incoming())
         && incoming().ownerId == request.auth.uid
+        && incoming().adminEmail == request.auth.token.email
+        && incoming().plan == 'trial'
+        && incoming().subscriptionStatus == 'trial'
+        && incoming().maxSites <= 10
+        && ('termsAcceptedAt' in incoming())
+        && incoming().termsAcceptedAt == request.time
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isValidId(orgId) && isPlatformOwner() && isValidOrganization(incoming())
+      allow update: if isValidId(orgId) && isVerified() && isValidOrganization(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
+        && incoming().adminEmail == existing().adminEmail
+        && incoming().updatedAt == request.time
+        && (isOrgAdmin(orgId) || existing().adminEmail == request.auth.token.email)
+        && (
+          // Profile / secret link rotation (subscription fields unchanged)
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'slug', 'accessCode', 'country', 'phone', 'metricId', 'updatedAt'
+          ]) ||
+          // Atomic voucher redemption to activate/renew annual subscription
+          (
+            'lastVoucherCode' in incoming()
+            && isValidId(incoming().lastVoucherCode)
+            && incoming().lastVoucherCode != existing().get('lastVoucherCode', '')
+            && exists(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode))
+            && get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.status == 'available'
+            && getAfter(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.status == 'redeemed'
+            && incoming().plan == get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.plan
+            && incoming().maxSites == get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.maxSites
+            && incoming().subscriptionStatus == 'active'
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Secret slug directory: get by exact slug only; NO list (even for platform owner!)
+    match /orgDirectory/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if false;
+      allow create: if isValidSlug(slug) && isVerified() && isValidOrgDirectory(incoming())
+        && incoming().updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/organizations/$(incoming().orgId)).data.adminEmail == request.auth.token.email;
+      allow update: if isValidSlug(slug) && isVerified() && isValidOrgDirectory(incoming())
+        && incoming().updatedAt == request.time
+        && get(/databases/$(database)/documents/organizations/$(existing().orgId)).data.adminEmail == request.auth.token.email;
+      allow delete: if isValidSlug(slug) && isVerified()
+        && get(/databases/$(database)/documents/organizations/$(existing().orgId)).data.adminEmail == request.auth.token.email;
+    }
+
+    // Strictly anonymous metrics (NO name, NO email, NO slug, NO orgId, NO accessCode)
+    match /tenantMetrics/{metricId} {
+      allow get: if isValidId(metricId) && isPlatformOwner();
+      allow list: if isPlatformOwner();
+      allow create: if isValidId(metricId) && isVerified() && isValidTenantMetric(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(metricId) && isVerified() && isValidTenantMetric(incoming())
         && incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
-    // Public-safe slug directory (no PII; get by exact slug only, no public list)
-    match /orgDirectory/{slug} {
-      allow get: if isValidSlug(slug);
+    // Anonymous one-time activation vouchers
+    match /subscriptionVouchers/{code} {
+      allow get: if isValidId(code) && isVerified();
       allow list: if isPlatformOwner();
-      allow create: if isValidSlug(slug) && isPlatformOwner() && isValidOrgDirectory(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isValidSlug(slug) && isPlatformOwner() && isValidOrgDirectory(incoming())
-        && incoming().updatedAt == request.time;
-      allow delete: if isValidSlug(slug) && isPlatformOwner();
+      allow create: if isValidId(code) && isPlatformOwner() && isValidVoucher(incoming())
+        && incoming().status == 'available'
+        && !('redeemedAt' in incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(code) && isVerified() && isValidVoucher(incoming())
+        && existing().status == 'available'
+        && incoming().status == 'redeemed'
+        && incoming().redeemedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'redeemedAt']);
+      allow delete: if isValidId(code) && isPlatformOwner() && existing().status == 'available';
     }
 
-    // Prospective organization workspace requests
+    // Automatic platform updates broadcast feed (visible to all authenticated subscribers)
+    match /platformUpdates/{updateId} {
+      allow get: if isValidId(updateId) && isVerified();
+      allow list: if isVerified();
+      allow create: if isValidId(updateId) && isPlatformOwner() && isValidPlatformUpdate(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(updateId) && isPlatformOwner() && isValidPlatformUpdate(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(updateId) && isPlatformOwner();
+    }
+
+    // Legacy orgRequests collection: locked down (no PII list by owner; only count if ever needed)
     match /orgRequests/{reqId} {
-      allow get: if isValidId(reqId) && isPlatformOwner();
-      allow list: if isPlatformOwner();
+      allow get: if false;
+      allow list: if false;
       allow create: if isValidId(reqId) && isValidOrgRequest(incoming())
         && incoming().status == 'pending'
         && !('createdOrgId' in incoming())
         && incoming().createdAt == request.time;
-      allow update: if isValidId(reqId) && isPlatformOwner() && isValidOrgRequest(incoming())
-        && incoming().createdAt == existing().createdAt;
-      allow delete: if isValidId(reqId) && isPlatformOwner();
+      allow update: if false;
+      allow delete: if false;
     }
 
+    // Zero-knowledge: Platform Owner CANNOT list or read other organizations' users!
     match /users/{userId} {
       allow get: if isValidId(userId) && (
-        isPlatformOwner() ||
         (isSignedIn() && request.auth.uid == userId) ||
         isOrgAdmin(existing().orgId)
       );
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         myProfile().role == 'admin' &&
-        resource.data.orgId == myProfile().orgId
-      );
+        resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(userId) && isVerified() && isValidUser(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
+        && request.auth.uid == userId
+        && incoming().email == request.auth.token.email
+        && incoming().siteIds.size() == 0
         && (
-          isPlatformOwner() || (
-            request.auth.uid == userId
-            && incoming().email == request.auth.token.email
-            && incoming().siteIds.size() == 0
-            && (
-              // Designated Org Admin auto-activated when matching organization.adminEmail
-              (
-                incoming().role == 'admin'
-                && incoming().status == 'active'
-                && exists(/databases/$(database)/documents/organizations/$(incoming().orgId))
-                && get(/databases/$(database)/documents/organizations/$(incoming().orgId)).data.adminEmail == request.auth.token.email
-              ) ||
-              // Site manager joining organization starts pending
-              (
-                incoming().role == 'site_manager'
-                && incoming().status == 'pending'
-                && (incoming().orgId == 'unassigned' || exists(/databases/$(database)/documents/organizations/$(incoming().orgId)))
-              )
-            )
+          // Platform owner creates their own platform-scoped profile only
+          (isPlatformOwner() && incoming().orgId == 'platform' && incoming().role == 'admin' && incoming().status == 'active') ||
+          // Org Admin auto-activated when matching their own organization.adminEmail (including atomic onboarding via getAfter)
+          (
+            incoming().role == 'admin'
+            && incoming().status == 'active'
+            && incoming().orgId != 'platform'
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().orgId)).data.adminEmail == request.auth.token.email
+          ) ||
+          // Site manager joining organization starts pending
+          (
+            incoming().role == 'site_manager'
+            && incoming().status == 'pending'
+            && (incoming().orgId == 'unassigned' || exists(/databases/$(database)/documents/organizations/$(incoming().orgId)))
           )
         );
       allow update: if isValidId(userId) && isVerified() && isValidUser(incoming())
@@ -613,13 +718,21 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isPlatformOwner() || (
-            isOrgAdmin(existing().orgId)
-            && incoming().orgId == existing().orgId
-          ) || (
+          (isOrgAdmin(existing().orgId) && incoming().orgId == existing().orgId) ||
+          (
             request.auth.uid == userId
             && incoming().orgId == existing().orgId
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'jobTitle', 'updatedAt'])
+          ) ||
+          // Allow unassigned user to bind themselves as admin to their newly created self-service org
+          (
+            request.auth.uid == userId
+            && existing().orgId == 'unassigned'
+            && incoming().orgId != 'platform'
+            && incoming().orgId != 'unassigned'
+            && incoming().role == 'admin'
+            && incoming().status == 'active'
+            && getAfter(/databases/$(database)/documents/organizations/$(incoming().orgId)).data.adminEmail == request.auth.token.email
           )
         );
       allow delete: if false;
@@ -633,13 +746,13 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isPlatformOwner() && userId != request.auth.uid;
     }
 
+    // ---- Operational Tenant Collections (ZERO Platform Owner Access) ----
+
     match /sites/{siteId} {
       allow get: if isValidId(siteId) && hasOrgSiteAccess(existing().orgId, siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.id in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.id in myProfile().siteIds);
       allow create: if isValidId(siteId) && isOrgAdmin(incoming().orgId) && isValidSite(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -654,11 +767,9 @@ service cloud.firestore {
 
     match /risks/{riskId} {
       allow get: if isValidId(riskId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(riskId) && isVerified() && isValidRisk(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -691,11 +802,9 @@ service cloud.firestore {
 
     match /riskHistory/{historyId} {
       allow get: if isValidId(historyId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(historyId) && isVerified() && isValidRiskHistory(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -706,11 +815,9 @@ service cloud.firestore {
 
     match /fireEquipment/{eqId} {
       allow get: if isValidId(eqId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(eqId) && isVerified() && isValidFireEquipment(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -735,11 +842,9 @@ service cloud.firestore {
 
     match /fireInspections/{inspId} {
       allow get: if isValidId(inspId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(inspId) && isVerified() && isValidFireInspection(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -750,11 +855,9 @@ service cloud.firestore {
 
     match /actions/{actionId} {
       allow get: if isValidId(actionId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(actionId) && isVerified() && isValidAction(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -782,11 +885,9 @@ service cloud.firestore {
 
     match /incidents/{incidentId} {
       allow get: if isValidId(incidentId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(incidentId) && isVerified() && isValidIncident(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -813,7 +914,7 @@ service cloud.firestore {
 
     match /audits/{auditId} {
       allow get: if isValidId(auditId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(auditId) && isOrgAdmin(incoming().orgId) && isValidAudit(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -828,11 +929,9 @@ service cloud.firestore {
 
     match /plans/{planId} {
       allow get: if isValidId(planId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(planId) && isVerified() && isValidPlan(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -857,11 +956,9 @@ service cloud.firestore {
 
     match /drills/{drillId} {
       allow get: if isValidId(drillId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
-      allow list: if isPlatformOwner() || (
-        hasActiveProfile() &&
+      allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
-        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds)
-      );
+        (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(drillId) && isVerified() && isValidDrill(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -872,7 +969,7 @@ service cloud.firestore {
 
     match /qualityPdca/{pdcaId} {
       allow get: if isValidId(pdcaId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(pdcaId) && isOrgAdmin(incoming().orgId) && isValidPdca(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -887,7 +984,7 @@ service cloud.firestore {
 
     match /swot/{swotId} {
       allow get: if isValidId(swotId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(swotId) && isOrgAdmin(incoming().orgId) && isValidSwot(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -902,7 +999,7 @@ service cloud.firestore {
 
     match /ishikawa/{ishikawaId} {
       allow get: if isValidId(ishikawaId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(ishikawaId) && isOrgAdmin(incoming().orgId) && isValidIshikawa(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -917,7 +1014,7 @@ service cloud.firestore {
 
     match /envMetrics/{metricId} {
       allow get: if isValidId(metricId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(metricId) && isOrgAdmin(incoming().orgId) && isValidEnvMetric(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -932,8 +1029,7 @@ service cloud.firestore {
 
     match /userInvitations/{invId} {
       allow get: if isValidId(invId) && (isOrgAdmin(existing().orgId) || (isVerified() && existing().email == request.auth.token.email));
-      allow list: if isPlatformOwner()
-        || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId)
+      allow list: if (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId)
         || (isVerified() && resource.data.email == request.auth.token.email);
       allow create: if isValidId(invId) && isOrgAdmin(incoming().orgId) && isValidInvitation(incoming())
         && incoming().ownerId == request.auth.uid
@@ -947,7 +1043,7 @@ service cloud.firestore {
 
     match /backups/{backupId} {
       allow get: if isValidId(backupId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(backupId) && isOrgAdmin(incoming().orgId) && isValidBackup(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time;
@@ -969,7 +1065,7 @@ service cloud.firestore {
 
     match /activityLog/{logId} {
       allow get: if isValidId(logId) && isOrgAdmin(existing().orgId);
-      allow list: if isPlatformOwner() || (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId);
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
       allow create: if isValidId(logId) && isVerified() && isValidActivityLog(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time

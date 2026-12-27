@@ -8,6 +8,7 @@ export type UserStatus = 'active' | 'pending' | 'suspended';
 export type SubscriptionPlan = 'trial' | 'annual' | 'enterprise';
 export type SubscriptionStatus = 'active' | 'trial' | 'expired' | 'suspended';
 export type OrgRequestStatus = 'pending' | 'approved' | 'rejected';
+export type UpdateCategory = 'feature' | 'security' | 'compliance' | 'maintenance';
 
 export type ModuleId =
   | 'platform_console'
@@ -34,6 +35,8 @@ export interface BaseDoc {
 export interface Organization extends BaseDoc {
   name: string;
   slug: string;
+  accessCode?: string;
+  metricId?: string;
   adminEmail: string;
   country?: string;
   phone?: string;
@@ -43,15 +46,58 @@ export interface Organization extends BaseDoc {
   subscriptionExpiresAt: string;
   maxSites: number;
   annualPriceUsd?: number;
+  termsAcceptedAt?: Timestamp | string;
+  termsVersion?: string;
+  lastVoucherCode?: string;
 }
 
 export interface OrgDirectoryEntry {
-  id: string; // slug
+  id: string; // secret slug
   orgId: string;
   name: string;
   slug: string;
   active: boolean;
   updatedAt?: Timestamp | string;
+}
+
+/**
+ * Strictly anonymous subscription metric visible to the Platform Owner.
+ * Contains ZERO organization name, email, slug, orgId, or access code.
+ */
+export interface TenantMetric {
+  id: string;
+  plan: SubscriptionPlan;
+  subscriptionStatus: SubscriptionStatus;
+  expiresAt: string;
+  maxSites: number;
+  annualPriceUsd: number;
+  updatedAt?: Timestamp | string;
+}
+
+/**
+ * One-time anonymous activation voucher issued by Platform Owner upon payment.
+ * Contains ZERO organization identity after redemption.
+ */
+export interface SubscriptionVoucher {
+  id: string; // secret voucher code
+  plan: SubscriptionPlan;
+  maxSites: number;
+  durationDays: number;
+  annualPriceUsd: number;
+  status: 'available' | 'redeemed';
+  createdAt?: Timestamp | string;
+  redeemedAt?: Timestamp | string;
+}
+
+export interface PlatformUpdate {
+  id: string;
+  version: string;
+  title: string;
+  summary: string;
+  category: UpdateCategory;
+  publishedAt: string;
+  ownerId: string;
+  createdAt?: Timestamp | string;
 }
 
 export interface OrgRequest {

@@ -19,7 +19,25 @@ export function isSubscriptionActive(org: Organization | null): boolean {
   return true;
 }
 
+export function getDaysUntilExpiry(expiresAt?: string | null): number {
+  if (!expiresAt) return 0;
+  const now = new Date(`${todayIso()}T00:00:00Z`).getTime();
+  const exp = new Date(`${expiresAt.slice(0, 10)}T00:00:00Z`).getTime();
+  if (Number.isNaN(exp)) return 0;
+  return Math.ceil((exp - now) / (1000 * 60 * 60 * 24));
+}
+
+export function isExpiringSoon(org: Organization | null, days = 30): boolean {
+  if (!org) return false;
+  if (!isSubscriptionActive(org)) return false;
+  const left = getDaysUntilExpiry(org.subscriptionExpiresAt);
+  return left >= 0 && left <= days;
+}
+
 export function getAccessibleModules(role: UserRole, isPlatformOwner = false): ModuleId[] {
+  if (isPlatformOwner) {
+    return ['platform_console'];
+  }
   const baseAdmin: ModuleId[] = [
     'general_dashboard',
     'admin_portal',
@@ -34,9 +52,6 @@ export function getAccessibleModules(role: UserRole, isPlatformOwner = false): M
     'environment',
     'reports',
   ];
-  if (isPlatformOwner) {
-    return ['platform_console', ...baseAdmin];
-  }
   if (role === 'admin') {
     return baseAdmin;
   }

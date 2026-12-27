@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Check, Copy, DatabaseBackup, Download, Plus, Upload } from 'lucide-react';
+import { Check, Copy, DatabaseBackup, Download, Eye, EyeOff, KeyRound, Lock, Plus, RefreshCw, Upload } from 'lucide-react';
 import { downloadJson } from '../../lib/exportUtils';
 import { getTranslations } from '../../lib/i18n';
 import {
@@ -7,13 +7,16 @@ import {
   buildOrgLink,
   createCloudBackup,
   createInvitation,
+  redeemSubscriptionVoucher,
   restoreFromCloudBackup,
   restoreMergeFromPayload,
   revokeInvitation,
+  rotateOrgSecretLink,
   saveSite,
   seedSampleOperationalData,
   updateUserAdmin,
 } from '../../lib/firestoreService';
+import { getDaysUntilExpiry, isExpiringSoon } from '../../lib/rbac';
 import { formatTimestamp } from '../../lib/riskUtils';
 import type { Lang, Organization, QhseDataBundle, Site, UserProfile, UserRole, UserStatus } from '../../types/qhse';
 import { EmptyState, Field, FilterTabs, inputCls, Modal, PageHeader, primaryBtnCls, secondaryBtnCls, statusColorClass, textActionBtnCls } from '../ui/Primitives';
@@ -26,13 +29,18 @@ interface Props {
   lang: Lang;
   profile: UserProfile | null;
   onRefresh: () => Promise<void>;
+  onOrgUpdated?: (updated: Organization) => void;
+  onShowNewCredentials?: (creds: { title: string; slug: string; accessCode?: string; expiresAt?: string }) => void;
 }
 
 const MAX_JSON_BYTES = 15 * 1024 * 1024; // 15 MB limit per spec
 
-export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefresh }: Props) {
+export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefresh, onOrgUpdated, onShowNewCredentials }: Props) {
   const t = getTranslations(lang);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedField, setCopiedField] = useState<'link' | 'code' | ''>('');
+  const [showSecrets, setShowSecrets] = useState(false);
+  const [voucherCode, setVoucherCode] = useState('');
+  const [voucherError, setVoucherError] = useState('');
   const [tab, setTab] = useState<'users' | 'sites' | 'backup' | 'activity'>('users');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState('');
@@ -197,6 +205,86 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
     setSiteOpen(true);
   };
 
+  const handleRotateLink = async () => {
+    if (!organization) return;
+    setSaving(true);
+    setMsg('');
+    setVoucherError('');
+    try {
+      const res = await rotateOrgSecretLink(organization);
+      const updated: Organization = {
+        ...organization,
+        slug: res.newSlug,
+        accessCode: res.newAccessCode,
+        metricId: res.metricId,
+      };
+      onOrgUpdated?.(updated);
+      onShowNewCredentials?.({
+        title: t.saas.secretCredentialsTitle,
+        slug: res.newSlug,
+        accessCode: res.newAccessCode,
+        expiresAt: updated.subscriptionExpiresAt,
+      });
+      setShowSecrets(true);
+    } catch (err) {
+      setVoucherError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRedeemVoucher = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!organization || !voucherCode.trim()) return;
+    setSaving(true);
+    setVoucherError('');
+    setMsg('');
+    try {
+      const res = await redeemSubscriptionVoucher(organization, voucherCode);
+      const updated: Organization = {
+        ...organization,
+        slug: res.newSlug,
+        accessCode: res.newAccessCode,
+        subscriptionExpiresAt: res.newExpiry,
+        plan: res.plan,
+        maxSites: res.maxSites,
+        annualPriceUsd: res.annualPriceUsd,
+        subscriptionStatus: 'active',
+        metricId: res.metricId,
+      };
+      setVoucherCode('');
+      onOrgUpdated?.(updated);
+      onShowNewCredentials?.({
+        title: t.saas.voucherSuccessTitle,
+        slug: res.newSlug,
+        accessCode: res.newAccessCode,
+        expiresAt: res.newExpiry,
+      });
+      setShowSecrets(true);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : String(err);
+      if (code === 'VOUCHER_NOT_FOUND') setVoucherError(t.saas.voucherNotFound);
+      else if (code === 'VOUCHER_ALREADY_USED') setVoucherError(t.saas.voucherAlreadyUsed);
+      else if (code === 'INVALID_VOUCHER') setVoucherError(t.saas.voucherInvalid);
+      else setVoucherError(code);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const copySecret = async (field: 'link' | 'code', val: string) => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedField(field);
+      setTimeout(() => setCopiedField(''), 2000);
+    } catch {
+      setMsg(val);
+    }
+  };
+
+  const daysLeft = organization ? getDaysUntilExpiry(organization.subscriptionExpiresAt) : 0;
+  const expiring = isExpiringSoon(organization, 30);
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -218,40 +306,111 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
       />
 
       {organization && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div className="space-y-1 min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">{organization.name}</span>
-              <span className="text-xs text-slate-400">·</span>
-              <span className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">{t.saas.subActive}</span>
-              <span className="text-xs text-slate-400">·</span>
-              <span className="text-xs font-mono-num text-slate-500">
-                {t.saas.expiresOn}: {organization.subscriptionExpiresAt}
-              </span>
-              <span className="text-xs text-slate-400">·</span>
-              <span className="text-xs font-mono-num text-slate-500">
-                {bundle.sites.length}/{organization.maxSites} {t.admin.tabSites}
-              </span>
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
+          <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Lock className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">{organization.name}</span>
+                <span className="text-xs text-slate-400">·</span>
+                <span className={`text-xs font-medium ${expiring ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                  {organization.subscriptionStatus === 'trial' ? t.saas.subTrial : t.saas.subActive}
+                </span>
+                <span className="text-xs text-slate-400">·</span>
+                <span className="text-xs font-mono-num text-slate-600 dark:text-slate-400">
+                  {t.saas.expiresOn}: {organization.subscriptionExpiresAt} ({Math.max(0, daysLeft)} {t.saas.daysLeft})
+                </span>
+                <span className="text-xs text-slate-400">·</span>
+                <span className="text-xs font-mono-num text-slate-500">
+                  {bundle.sites.length}/{organization.maxSites} {t.admin.tabSites}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                {t.saas.secretCredentialsWarning}
+              </p>
             </div>
-            <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 truncate">
-              {t.saas.dedicatedLink}: {buildOrgLink(organization.slug)}
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setShowSecrets((s) => !s)}
+                className={secondaryBtnCls}
+              >
+                {showSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {showSecrets ? t.saas.hide : t.saas.reveal}
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleRotateLink()}
+                className={secondaryBtnCls}
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                {t.saas.rotateLinkBtn}
+              </button>
+              <PWAInstallButton lang={lang} />
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
-            <button
-              type="button"
-              onClick={async () => {
-                await navigator.clipboard.writeText(buildOrgLink(organization.slug));
-                setCopiedLink(true);
-                setTimeout(() => setCopiedLink(false), 2000);
-              }}
-              className={secondaryBtnCls}
-            >
-              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-              {copiedLink ? t.saas.copied : t.saas.copyLink}
-            </button>
-            <PWAInstallButton lang={lang} />
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-500">{t.saas.secretLinkLabel}</div>
+                <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 truncate mt-0.5">
+                  {showSecrets ? buildOrgLink(organization.slug) : '••••••••••••••••••••••••••••'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copySecret('link', buildOrgLink(organization.slug))}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline shrink-0 cursor-pointer"
+              >
+                {copiedField === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedField === 'link' ? t.saas.copied : t.saas.copyLink}
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-500">{t.saas.secretCodeLabel}</div>
+                <div className="text-xs font-mono-num text-slate-900 dark:text-slate-100 truncate mt-0.5">
+                  {showSecrets ? (organization.accessCode || organization.slug) : '••••-••••-••••-••••'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copySecret('code', organization.accessCode || organization.slug)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline shrink-0 cursor-pointer"
+              >
+                {copiedField === 'code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedField === 'code' ? t.saas.copied : t.saas.copyCode}
+              </button>
+            </div>
           </div>
+
+          {/* Anonymous Voucher Redemption Form */}
+          <form onSubmit={handleRedeemVoucher} className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                {t.saas.voucherRedeemTitle}
+              </span>
+              <span className="text-[11px] text-slate-500">{t.saas.rotateConfirmHint}</span>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                value={voucherCode}
+                onChange={(e) => setVoucherCode(e.target.value.toUpperCase())}
+                placeholder={t.saas.voucherPlaceholder}
+                className={`${inputCls} font-mono-num text-xs sm:max-w-xs`}
+              />
+              <button type="submit" disabled={saving || !voucherCode.trim()} className={primaryBtnCls}>
+                {saving ? t.saving : t.saas.redeemBtn}
+              </button>
+            </div>
+            {voucherError && (
+              <p className="text-xs text-red-700 dark:text-red-400">{voucherError}</p>
+            )}
+          </form>
         </div>
       )}
 

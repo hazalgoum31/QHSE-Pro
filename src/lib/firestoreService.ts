@@ -30,8 +30,8 @@ import {
   type IshikawaAnalysis,
   type Organization,
   type OrgDirectoryEntry,
-  type OrgRequest,
   type OrgRequestStatus,
+  type PlatformUpdate,
   type QhseDataBundle,
   type QualityPdca,
   type Risk,
@@ -40,7 +40,10 @@ import {
   type Site,
   type SubscriptionPlan,
   type SubscriptionStatus,
+  type SubscriptionVoucher,
   type SwotItem,
+  type TenantMetric,
+  type UpdateCategory,
   type UserInvitation,
   type UserProfile,
   type UserRole,
@@ -53,6 +56,8 @@ import { computeReductionPct, computeRiskScore, todayIso } from './riskUtils';
 const MAX_LIST = 150;
 const CHUNK_SIZE = 35;
 
+export const CURRENT_TERMS_VERSION = '2026-1';
+
 export function normalizeSlug(raw: string): string {
   return raw
     .trim()
@@ -63,15 +68,45 @@ export function normalizeSlug(raw: string): string {
     .slice(0, 48);
 }
 
+function randomChars(length: number, alphabet: string): string {
+  const bytes = new Uint8Array(length);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let out = '';
+  for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length];
+  return out;
+}
+
+export function generateSecretSlug(): string {
+  return `ws-${randomChars(12, 'abcdefghjkmnpqrstuvwxyz23456789')}`;
+}
+
+export function generateAccessCode(): string {
+  const alpha = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return `QHSE-${randomChars(4, alpha)}-${randomChars(4, alpha)}-${randomChars(4, alpha)}`;
+}
+
+export function generateVoucherCode(): string {
+  const alpha = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return `KEY-${randomChars(4, alpha)}-${randomChars(4, alpha)}-${randomChars(4, alpha)}`;
+}
+
 export function buildOrgLink(slug: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return `${origin}/?org=${encodeURIComponent(normalizeSlug(slug))}`;
 }
 
-export function addOneYearIso(baseDateIso?: string): string {
-  const base = baseDateIso && baseDateIso >= todayIso() ? new Date(baseDateIso) : new Date();
-  base.setFullYear(base.getFullYear() + 1);
+export function addDaysIso(days: number, baseDateIso?: string): string {
+  const base = baseDateIso && baseDateIso >= todayIso() ? new Date(`${baseDateIso.slice(0, 10)}T00:00:00Z`) : new Date(`${todayIso()}T00:00:00Z`);
+  base.setUTCDate(base.getUTCDate() + Math.max(1, Math.round(days)));
   return base.toISOString().slice(0, 10);
+}
+
+export function addOneYearIso(baseDateIso?: string): string {
+  return addDaysIso(365, baseDateIso);
 }
 
 function requireUid(): string {
@@ -84,7 +119,7 @@ function actorLabel(profile?: UserProfile | null): string {
   return profile?.displayName || auth.currentUser?.displayName || auth.currentUser?.email || 'User';
 }
 
-// ---- Public Organization Directory & Requests ----
+// ---- Exact-Slug Organization Directory (no list allowed) ----
 export async function getOrgDirectoryEntry(slug: string): Promise<OrgDirectoryEntry | null> {
   const clean = normalizeSlug(slug);
   if (!clean || clean.length < 2) return null;
@@ -142,147 +177,388 @@ export async function submitOrgRequest(input: {
   }
 }
 
-// ---- Platform Owner Console Operations ----
-export async function loadPlatformData(): Promise<{ organizations: Organization[]; orgRequests: OrgRequest[] }> {
+// ---- Platform Owner Zero-Knowledge Console Operations ----
+export async function loadPlatformData(): Promise<{
+  metrics: TenantMetric[];
+  vouchers: SubscriptionVoucher[];
+  updates: PlatformUpdate[];
+}> {
   try {
-    const [orgSnap, reqSnap] = await Promise.all([
-      getDocs(query(collection(db, 'organizations'), limit(MAX_LIST))),
-      getDocs(query(collection(db, 'orgRequests'), limit(MAX_LIST))),
+    const [metricSnap, voucherSnap, updateSnap] = await Promise.all([
+      getDocs(query(collection(db, 'tenantMetrics'), limit(MAX_LIST))),
+      getDocs(query(collection(db, 'subscriptionVouchers'), limit(MAX_LIST))),
+      getDocs(query(collection(db, 'platformUpdates'), limit(MAX_LIST))),
     ]);
-    const organizations = orgSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<Organization, 'id'>) }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    const orgRequests = reqSnap.docs
-      .map((d) => ({ id: d.id, ...(d.data() as Omit<OrgRequest, 'id'>) }));
-    return { organizations, orgRequests };
+    const metrics = metricSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantMetric, 'id'>) }));
+    const vouchers = voucherSnap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<SubscriptionVoucher, 'id'>) }))
+      .sort((a, b) => (a.status === b.status ? b.id.localeCompare(a.id) : a.status === 'available' ? -1 : 1));
+    const updates = updateSnap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformUpdate, 'id'>) }))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || '') || b.id.localeCompare(a.id));
+    return { metrics, vouchers, updates };
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, 'organizations');
+    handleFirestoreError(err, OperationType.LIST, 'tenantMetrics');
   }
 }
 
-export async function saveOrganization(input: {
-  id?: string;
-  name: string;
-  slug: string;
-  adminEmail: string;
-  country?: string;
-  phone?: string;
+export async function createSubscriptionVouchers(input: {
   plan: SubscriptionPlan;
-  subscriptionStatus: SubscriptionStatus;
-  subscriptionStartsAt: string;
-  subscriptionExpiresAt: string;
   maxSites: number;
-  annualPriceUsd?: number;
-  previousSlug?: string;
+  durationDays: number;
+  annualPriceUsd: number;
+  count: number;
+}): Promise<string[]> {
+  const qty = Math.max(1, Math.min(10, Math.round(Number(input.count || 1))));
+  const maxSites = Math.max(1, Math.min(500, Math.round(Number(input.maxSites || 10))));
+  const durationDays = Math.max(1, Math.min(1825, Math.round(Number(input.durationDays || 365))));
+  const annualPriceUsd = Math.max(0, Number(input.annualPriceUsd || 0));
+
+  const codes: string[] = [];
+  const batch = writeBatch(db);
+  for (let i = 0; i < qty; i++) {
+    const code = generateVoucherCode();
+    codes.push(code);
+    batch.set(doc(db, 'subscriptionVouchers', code), {
+      plan: input.plan,
+      maxSites,
+      durationDays,
+      annualPriceUsd,
+      status: 'available',
+      createdAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+    return codes;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, 'subscriptionVouchers');
+  }
+}
+
+export async function deleteVoucher(code: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'subscriptionVouchers', code));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `subscriptionVouchers/${code}`);
+  }
+}
+
+export async function loadPlatformUpdates(): Promise<PlatformUpdate[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'platformUpdates'), limit(50)));
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformUpdate, 'id'>) }))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || '') || b.id.localeCompare(a.id));
+  } catch {
+    return [];
+  }
+}
+
+export async function publishPlatformUpdate(input: {
+  version: string;
+  title: string;
+  summary: string;
+  category: UpdateCategory;
 }): Promise<string> {
   const uid = requireUid();
-  const slug = normalizeSlug(input.slug);
-  if (slug.length < 2) throw new Error('Invalid organization slug');
-  const id = input.id || `org-${slug}-${Date.now().toString(36).slice(-4)}`;
-
-  const orgPayload = {
-    name: input.name.trim().slice(0, 140),
-    slug,
-    adminEmail: input.adminEmail.trim().toLowerCase().slice(0, 160),
-    country: (input.country || '').trim().slice(0, 80),
-    phone: (input.phone || '').trim().slice(0, 40),
-    plan: input.plan,
-    subscriptionStatus: input.subscriptionStatus,
-    subscriptionStartsAt: input.subscriptionStartsAt.slice(0, 30),
-    subscriptionExpiresAt: input.subscriptionExpiresAt.slice(0, 30),
-    maxSites: Math.max(1, Math.min(500, Math.round(Number(input.maxSites || 5)))),
-    annualPriceUsd: Number(input.annualPriceUsd || 0),
-  };
-
+  const id = generateDocId('upd');
   try {
-    if (input.id) {
-      await updateDoc(doc(db, 'organizations', id), {
-        ...orgPayload,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(doc(db, 'organizations', id), {
-        ...orgPayload,
-        ownerId: uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    if (input.previousSlug && input.previousSlug !== slug) {
-      try {
-        await deleteDoc(doc(db, 'orgDirectory', input.previousSlug));
-      } catch {
-        // ignore missing old directory entry
-      }
-    }
-
-    await setDoc(doc(db, 'orgDirectory', slug), {
-      orgId: id,
-      name: orgPayload.name,
-      slug,
-      active: orgPayload.subscriptionStatus === 'active' || orgPayload.subscriptionStatus === 'trial',
-      updatedAt: serverTimestamp(),
+    await setDoc(doc(db, 'platformUpdates', id), {
+      version: input.version.trim().slice(0, 30),
+      title: input.title.trim().slice(0, 160),
+      summary: input.summary.trim().slice(0, 800),
+      category: input.category,
+      publishedAt: todayIso(),
+      ownerId: uid,
+      createdAt: serverTimestamp(),
     });
-
     return id;
   } catch (err) {
-    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `organizations/${id}`);
+    handleFirestoreError(err, OperationType.CREATE, `platformUpdates/${id}`);
   }
 }
 
-export async function renewOrganizationSubscription(org: Organization): Promise<string> {
-  const newExpiry = addOneYearIso(org.subscriptionExpiresAt);
+export async function deletePlatformUpdate(id: string): Promise<void> {
   try {
-    await updateDoc(doc(db, 'organizations', org.id), {
-      plan: org.plan === 'trial' ? 'annual' : org.plan,
-      subscriptionStatus: 'active',
-      subscriptionExpiresAt: newExpiry,
+    await deleteDoc(doc(db, 'platformUpdates', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `platformUpdates/${id}`);
+  }
+}
+
+// ---- Self-Service Organization Onboarding & Secret Link Rotation ----
+export async function createSelfServiceOrganization(
+  input: {
+    name: string;
+    country?: string;
+    phone?: string;
+    expectedSites?: number;
+  },
+  existingProfile?: UserProfile | null
+): Promise<{ organization: Organization; profile: UserProfile }> {
+  const user = auth.currentUser;
+  if (!user || !user.email) throw new Error('Not authenticated');
+  const email = user.email.toLowerCase();
+  const orgId = `org-${randomChars(10, 'abcdefghjkmnpqrstuvwxyz23456789')}`;
+  const slug = generateSecretSlug();
+  const accessCode = generateAccessCode();
+  const metricId = generateDocId('mtr');
+  const startsAt = todayIso();
+  const expiresAt = addDaysIso(30, startsAt);
+  const maxSites = Math.max(1, Math.min(10, Math.round(Number(input.expectedSites || 5))));
+  const orgName = input.name.trim().slice(0, 140);
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'organizations', orgId), {
+    name: orgName,
+    slug,
+    accessCode,
+    metricId,
+    adminEmail: email,
+    country: (input.country || '').trim().slice(0, 80),
+    phone: (input.phone || '').trim().slice(0, 40),
+    plan: 'trial',
+    subscriptionStatus: 'trial',
+    subscriptionStartsAt: startsAt,
+    subscriptionExpiresAt: expiresAt,
+    maxSites,
+    annualPriceUsd: 0,
+    termsAcceptedAt: serverTimestamp(),
+    termsVersion: CURRENT_TERMS_VERSION,
+    ownerId: user.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'orgDirectory', slug), {
+    orgId,
+    name: orgName,
+    slug,
+    active: true,
+    updatedAt: serverTimestamp(),
+  });
+
+  // Strictly anonymous metric for platform owner counts (no name, email, slug, orgId, or accessCode)
+  batch.set(doc(db, 'tenantMetrics', metricId), {
+    plan: 'trial',
+    subscriptionStatus: 'trial',
+    expiresAt,
+    maxSites,
+    annualPriceUsd: 0,
+    updatedAt: serverTimestamp(),
+  });
+
+  const displayName = (existingProfile?.displayName || user.displayName || email.split('@')[0] || 'Admin').slice(0, 120);
+  if (existingProfile) {
+    batch.update(doc(db, 'users', user.uid), {
+      orgId,
+      role: 'admin',
+      status: 'active',
+      jobTitle: 'QHSE Organization Admin',
+      siteIds: [],
       updatedAt: serverTimestamp(),
     });
-    await setDoc(doc(db, 'orgDirectory', org.slug), {
-      orgId: org.id,
-      name: org.name,
-      slug: org.slug,
-      active: true,
+  } else {
+    batch.set(doc(db, 'users', user.uid), {
+      orgId,
+      email: email.slice(0, 160),
+      displayName,
+      jobTitle: 'QHSE Organization Admin',
+      role: 'admin',
+      status: 'active',
+      siteIds: [],
+      ownerId: user.uid,
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    return newExpiry;
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `organizations/${orgId}`);
+  }
+
+  const organization: Organization = {
+    id: orgId,
+    name: orgName,
+    slug,
+    accessCode,
+    metricId,
+    adminEmail: email,
+    country: (input.country || '').trim().slice(0, 80),
+    phone: (input.phone || '').trim().slice(0, 40),
+    plan: 'trial',
+    subscriptionStatus: 'trial',
+    subscriptionStartsAt: startsAt,
+    subscriptionExpiresAt: expiresAt,
+    maxSites,
+    annualPriceUsd: 0,
+    termsAcceptedAt: todayIso(),
+    termsVersion: CURRENT_TERMS_VERSION,
+    ownerId: user.uid,
+    createdAt: todayIso(),
+    updatedAt: todayIso(),
+  };
+
+  const profile: UserProfile = {
+    id: user.uid,
+    orgId,
+    email: email.slice(0, 160),
+    displayName,
+    jobTitle: 'QHSE Organization Admin',
+    role: 'admin',
+    status: 'active',
+    siteIds: [],
+    ownerId: user.uid,
+    createdAt: existingProfile?.createdAt || todayIso(),
+    updatedAt: todayIso(),
+  };
+
+  return { organization, profile };
+}
+
+export async function rotateOrgSecretLink(org: Organization): Promise<{
+  newSlug: string;
+  newAccessCode: string;
+  metricId: string;
+}> {
+  const newSlug = generateSecretSlug();
+  const newAccessCode = generateAccessCode();
+  const metricId = org.metricId || generateDocId('mtr');
+
+  let oldDirExists = false;
+  if (org.slug && org.slug !== newSlug) {
+    try {
+      const oldSnap = await getDoc(doc(db, 'orgDirectory', org.slug));
+      oldDirExists = oldSnap.exists();
+    } catch {
+      oldDirExists = false;
+    }
+  }
+
+  const batch = writeBatch(db);
+  if (oldDirExists) {
+    batch.delete(doc(db, 'orgDirectory', org.slug));
+  }
+  batch.set(doc(db, 'orgDirectory', newSlug), {
+    orgId: org.id,
+    name: org.name,
+    slug: newSlug,
+    active: org.subscriptionStatus === 'active' || org.subscriptionStatus === 'trial',
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'organizations', org.id), {
+    slug: newSlug,
+    accessCode: newAccessCode,
+    metricId,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return { newSlug, newAccessCode, metricId };
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `organizations/${org.id}`);
   }
 }
 
-export async function setOrganizationStatus(org: Organization, status: SubscriptionStatus): Promise<void> {
+export async function redeemSubscriptionVoucher(
+  org: Organization,
+  rawCode: string
+): Promise<{
+  newSlug: string;
+  newAccessCode: string;
+  newExpiry: string;
+  plan: SubscriptionPlan;
+  maxSites: number;
+  annualPriceUsd: number;
+  metricId: string;
+}> {
+  const code = rawCode.trim().toUpperCase();
+  if (!code || !/^[A-Z0-9-]+$/.test(code)) {
+    throw new Error('INVALID_VOUCHER');
+  }
+
+  const vSnap = await getDoc(doc(db, 'subscriptionVouchers', code));
+  if (!vSnap.exists()) {
+    throw new Error('VOUCHER_NOT_FOUND');
+  }
+  const voucher = vSnap.data() as Omit<SubscriptionVoucher, 'id'>;
+  if (voucher.status !== 'available') {
+    throw new Error('VOUCHER_ALREADY_USED');
+  }
+
+  const baseDate = org.subscriptionExpiresAt && org.subscriptionExpiresAt >= todayIso() ? org.subscriptionExpiresAt : todayIso();
+  const newExpiry = addDaysIso(voucher.durationDays || 365, baseDate);
+  const newSlug = generateSecretSlug();
+  const newAccessCode = generateAccessCode();
+  const metricId = org.metricId || generateDocId('mtr');
+
+  let oldDirExists = false;
+  if (org.slug && org.slug !== newSlug) {
+    try {
+      const oldSnap = await getDoc(doc(db, 'orgDirectory', org.slug));
+      oldDirExists = oldSnap.exists();
+    } catch {
+      oldDirExists = false;
+    }
+  }
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'subscriptionVouchers', code), {
+    status: 'redeemed',
+    redeemedAt: serverTimestamp(),
+  });
+
+  if (oldDirExists) {
+    batch.delete(doc(db, 'orgDirectory', org.slug));
+  }
+
+  batch.set(doc(db, 'orgDirectory', newSlug), {
+    orgId: org.id,
+    name: org.name,
+    slug: newSlug,
+    active: true,
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.update(doc(db, 'organizations', org.id), {
+    plan: voucher.plan,
+    subscriptionStatus: 'active',
+    subscriptionExpiresAt: newExpiry,
+    maxSites: voucher.maxSites,
+    annualPriceUsd: voucher.annualPriceUsd,
+    lastVoucherCode: code,
+    slug: newSlug,
+    accessCode: newAccessCode,
+    metricId,
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, 'tenantMetrics', metricId), {
+    plan: voucher.plan,
+    subscriptionStatus: 'active',
+    expiresAt: newExpiry,
+    maxSites: voucher.maxSites,
+    annualPriceUsd: voucher.annualPriceUsd,
+    updatedAt: serverTimestamp(),
+  });
+
   try {
-    await updateDoc(doc(db, 'organizations', org.id), {
-      subscriptionStatus: status,
-      updatedAt: serverTimestamp(),
-    });
-    await setDoc(doc(db, 'orgDirectory', org.slug), {
-      orgId: org.id,
-      name: org.name,
-      slug: org.slug,
-      active: status === 'active' || status === 'trial',
-      updatedAt: serverTimestamp(),
-    });
+    await batch.commit();
+    return {
+      newSlug,
+      newAccessCode,
+      newExpiry,
+      plan: voucher.plan,
+      maxSites: voucher.maxSites,
+      annualPriceUsd: voucher.annualPriceUsd,
+      metricId,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `organizations/${org.id}`);
-  }
-}
-
-export async function updateOrgRequestStatus(
-  reqId: string,
-  status: OrgRequestStatus,
-  createdOrgId?: string
-): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'orgRequests', reqId), {
-      status,
-      ...(createdOrgId ? { createdOrgId } : {}),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `orgRequests/${reqId}`);
   }
 }
 
@@ -320,9 +596,10 @@ export async function ensureUserProfile(targetOrgId?: string | null): Promise<{
     const data = snap.data() as Omit<UserProfile, 'id'>;
     const profile: UserProfile = { id: snap.id, ...data };
     const isAdminFlag = isPlatformOwner || (profile.role === 'admin' && profile.status === 'active');
-    const org = profile.orgId && profile.orgId !== 'platform' && profile.orgId !== 'unassigned'
-      ? await getOrganizationById(profile.orgId)
-      : null;
+    const org =
+      !isPlatformOwner && profile.orgId && profile.orgId !== 'platform' && profile.orgId !== 'unassigned'
+        ? await getOrganizationById(profile.orgId)
+        : null;
     return { profile, isAdmin: isAdminFlag, isPlatformOwner, organization: org };
   }
 

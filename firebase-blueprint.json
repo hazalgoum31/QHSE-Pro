@@ -7,6 +7,8 @@
       "properties": {
         "name": { "type": "string", "minLength": 2, "maxLength": 140 },
         "slug": { "type": "string", "minLength": 2, "maxLength": 48, "pattern": "^[a-z0-9\\-]+$" },
+        "accessCode": { "type": "string", "maxLength": 64 },
+        "metricId": { "type": "string", "maxLength": 128 },
         "adminEmail": { "type": "string", "format": "email", "maxLength": 160 },
         "country": { "type": "string", "maxLength": 80 },
         "phone": { "type": "string", "maxLength": 40 },
@@ -16,6 +18,9 @@
         "subscriptionExpiresAt": { "type": "string", "maxLength": 30 },
         "maxSites": { "type": "integer" },
         "annualPriceUsd": { "type": "number" },
+        "termsAcceptedAt": { "type": "string", "format": "date-time" },
+        "termsVersion": { "type": "string", "maxLength": 30 },
+        "lastVoucherCode": { "type": "string", "maxLength": 64 },
         "ownerId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -34,6 +39,50 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["orgId", "name", "slug", "active", "updatedAt"]
+    },
+    "TenantMetric": {
+      "title": "Anonymous Tenant Metric",
+      "description": "Strictly anonymous subscription telemetry for platform owner counts (no name, email, slug, orgId, or access code).",
+      "type": "object",
+      "properties": {
+        "plan": { "type": "string", "enum": ["trial", "annual", "enterprise"] },
+        "subscriptionStatus": { "type": "string", "enum": ["active", "trial", "expired", "suspended"] },
+        "expiresAt": { "type": "string", "maxLength": 30 },
+        "maxSites": { "type": "integer" },
+        "annualPriceUsd": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["plan", "subscriptionStatus", "expiresAt", "maxSites", "annualPriceUsd", "updatedAt"]
+    },
+    "SubscriptionVoucher": {
+      "title": "Anonymous Activation Voucher",
+      "description": "One-time anonymous activation code redeemable by any organization admin to activate or renew + rotate link.",
+      "type": "object",
+      "properties": {
+        "plan": { "type": "string", "enum": ["trial", "annual", "enterprise"] },
+        "maxSites": { "type": "integer" },
+        "durationDays": { "type": "integer" },
+        "annualPriceUsd": { "type": "number" },
+        "status": { "type": "string", "enum": ["available", "redeemed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "redeemedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["plan", "maxSites", "durationDays", "annualPriceUsd", "status", "createdAt"]
+    },
+    "PlatformUpdate": {
+      "title": "Platform Broadcast Update",
+      "description": "Release note or compliance update broadcast automatically to all authenticated subscribers.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 800 },
+        "category": { "type": "string", "enum": ["feature", "security", "compliance", "maintenance"] },
+        "publishedAt": { "type": "string", "maxLength": 30 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "title", "summary", "category", "publishedAt", "ownerId", "createdAt"]
     },
     "OrgRequest": {
       "title": "Organization Workspace Request",
@@ -466,9 +515,12 @@
     }
   },
   "firestore": {
-    "/organizations/{orgId}": { "schema": { "$ref": "#/entities/Organization" }, "description": "Tenant organizations and annual subscriptions." },
-    "/orgDirectory/{slug}": { "schema": { "$ref": "#/entities/OrgDirectoryEntry" }, "description": "Public-safe slug lookup for branded sign-in screens." },
-    "/orgRequests/{reqId}": { "schema": { "$ref": "#/entities/OrgRequest" }, "description": "Prospective organization subscription requests." },
+    "/organizations/{orgId}": { "schema": { "$ref": "#/entities/Organization" }, "description": "Tenant organizations (zero platform owner access)." },
+    "/orgDirectory/{slug}": { "schema": { "$ref": "#/entities/OrgDirectoryEntry" }, "description": "Exact-slug lookup only (list disabled)." },
+    "/tenantMetrics/{metricId}": { "schema": { "$ref": "#/entities/TenantMetric" }, "description": "Strictly anonymous subscription metrics for platform owner counts." },
+    "/subscriptionVouchers/{code}": { "schema": { "$ref": "#/entities/SubscriptionVoucher" }, "description": "Anonymous one-time activation vouchers." },
+    "/platformUpdates/{updateId}": { "schema": { "$ref": "#/entities/PlatformUpdate" }, "description": "Automatic platform updates feed for all subscribers." },
+    "/orgRequests/{reqId}": { "schema": { "$ref": "#/entities/OrgRequest" }, "description": "Legacy locked request collection." },
     "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "User profiles and RBAC org/site assignments." },
     "/admins/{userId}": { "schema": { "$ref": "#/entities/AdminMarker" }, "description": "Platform owner marker docs." },
     "/sites/{siteId}": { "schema": { "$ref": "#/entities/Site" }, "description": "Industrial sites register scoped by orgId." },
