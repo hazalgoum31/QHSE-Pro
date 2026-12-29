@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { collection, doc, getDocs, setDoc } from 'firebase/firestore';
 import {
@@ -88,6 +90,15 @@ describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => 
     expect(preview.counts.SKIP_NON_ACCESS_STATUS).toBe(2);
     expect(preview.counts.MANUAL_REVIEW_INVALID_EXPIRY).toBe(1);
     expect(preview.counts.MANUAL_REVIEW_INVALID_STATUS).toBe(1);
+
+    // CI artifact: synthetic Emulator Preview report, never production data.
+    const reportDirectory = resolve(process.cwd(), 'reports');
+    mkdirSync(reportDirectory, { recursive: true });
+    writeFileSync(
+      resolve(reportDirectory, 'subscription-backfill-preview.json'),
+      JSON.stringify(preview, null, 2) + '\\n',
+      { encoding: 'utf8' }
+    );
 
     expect(preview.counts.SET_FUTURE_DEADLINE).toBe(1);
     expect(preview.counts.SET_HISTORICAL_DEADLINE).toBe(1);
