@@ -1,0 +1,35 @@
+name: Security & Rules Emulator Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  emulator-security-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint Firestore Security Rules
+        run: npm run lint:rules
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run Firebase Emulator security suite
+        run: npx firebase-tools emulators:exec --only firestore "npx vitest run"
