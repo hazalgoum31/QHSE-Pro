@@ -47,9 +47,13 @@ beforeEach(async () => {
 
 describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => {
   it('classifies missing fields and computes UTC deadlines without extending expired subscriptions', async () => {
-    const docs = await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    let docs: Array<{ id: string; [key: string]: unknown }> = [];
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const snapshot = await getDocs(collection(asFirestore(ctx), 'organizations'));
-      return snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
+      docs = snapshot.docs.map((item) => ({
+        id: item.id,
+        ...item.data(),
+      }));
     });
 
     const preview = buildSubscriptionBackfillPreview(docs, AS_OF);
@@ -71,17 +75,26 @@ describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => 
   });
 
   it('does not write or mutate any organization document while producing Preview', async () => {
-    const before = await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    type StoredOrganization = { id: string; data: Record<string, unknown> };
+    let before: StoredOrganization[] = [];
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const snapshot = await getDocs(collection(asFirestore(ctx), 'organizations'));
-      return snapshot.docs.map((item) => [item.id, item.data()]);
+      before = snapshot.docs.map((item) => ({
+        id: item.id,
+        data: item.data() as Record<string, unknown>,
+      }));
     });
 
-    const input = before.map(([id, data]) => ({ id, ...(data as Record<string, unknown>) }));
+    const input = before.map(({ id, data }) => ({ id, ...data }));
     buildSubscriptionBackfillPreview(input, AS_OF);
 
-    const after = await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    let after: StoredOrganization[] = [];
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const snapshot = await getDocs(collection(asFirestore(ctx), 'organizations'));
-      return snapshot.docs.map((item) => [item.id, item.data()]);
+      after = snapshot.docs.map((item) => ({
+        id: item.id,
+        data: item.data() as Record<string, unknown>,
+      }));
     });
     expect(after).toEqual(before);
   });
