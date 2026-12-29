@@ -58,8 +58,10 @@ export function initializeEmulatorInventoryDb(
   if (projectId !== EMULATOR_PROJECT_ID) {
     throw new Error('Safety stop: unexpected Emulator project ID.');
   }
-  const app = getApps().find((item) => item.name === appName)
-    ?? initializeApp({ projectId }, appName);
+  if (getApps().some((item) => item.name === appName)) {
+    throw new Error('Safety stop: refusing to reuse an existing Firebase app for inventory reads.');
+  }
+  const app = initializeApp({ projectId }, appName);
   return Object.freeze({
     db: getFirestore(app),
     deleteApp: () => deleteApp(app),
@@ -143,21 +145,28 @@ function parseArgs(argv: string[]): { asOfDate: string; pageSize: number; output
 async function main(): Promise<void> {
   assertEmulatorOnly();
   const args = parseArgs(process.argv.slice(2));
-  const app = getApps()[0] ?? initializeApp({ projectId: EMULATOR_PROJECT_ID });
-  const db = getFirestore(app);
-  const organizations = await readOrganizationInventory(db, {
-    asOfDate: args.asOfDate,
-    pageSize: args.pageSize,
-  });
-  const report = buildSubscriptionBackfillPreview(organizations, args.asOfDate);
-  const json = JSON.stringify(report, null, 2);
+  const emulatorClient = initializeEmulatorInventoryDb(
+    EMULATOR_PROJECT_ID,
+    'subscription-inventory-cli-emulator'
+  );
 
-  if (args.output) {
-    const outputPath = resolve(args.output);
-    writeFileSync(outputPath, json + '\n', { encoding: 'utf8', flag: 'wx' });
-    process.stdout.write('Read-only inventory report written to ' + outputPath + '\n');
-  } else {
-    process.stdout.write(json + '\n');
+  try {
+    const organizations = await readOrganizationInventory(emulatorClient, {
+      asOfDate: args.asOfDate,
+      pageSize: args.pageSize,
+    });
+    const report = buildSubscriptionBackfillPreview(organizations, args.asOfDate);
+    const json = JSON.stringify(report, null, 2);
+
+    if (args.output) {
+      const outputPath = resolve(args.output);
+      writeFileSync(outputPath, json + '\n', { encoding: 'utf8', flag: 'wx' });
+      process.stdout.write('Read-only inventory report written to ' + outputPath + '\n');
+    } else {
+      process.stdout.write(json + '\n');
+    }
+  } finally {
+    await emulatorClient.deleteApp();
   }
 }
 
