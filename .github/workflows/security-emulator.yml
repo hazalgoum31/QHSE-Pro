@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - qhse-pro-development
+      - 'fix/**'
   pull_request:
     branches:
       - main
