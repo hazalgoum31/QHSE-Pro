@@ -21,7 +21,7 @@ export interface InventoryOptions {
   pageSize?: number;
 }
 
-function assertEmulatorOnly(): void {
+export function assertEmulatorOnly(): void {
   const host = process.env.FIRESTORE_EMULATOR_HOST || '';
   const projectId = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || '';
   const hostIsLocal = /^(127\.0\.0\.1|localhost):\d+$/.test(host);
