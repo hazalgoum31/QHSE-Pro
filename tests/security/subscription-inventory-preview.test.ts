@@ -1,9 +1,9 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { doc, setDoc } from 'firebase/firestore';
 import { asFirestore, createEmulatorEnv, seedBaselineFixtures } from './emulatorHelpers';
-import { readOrganizationInventory } from '../../functions/scripts/subscription-inventory-preview';
+import { assertEmulatorOnly, readOrganizationInventory } from '../../functions/scripts/subscription-inventory-preview';
 
 const PROJECT_ID = 'demo-qhse-pro-security-test';
 let testEnv: Awaited<ReturnType<typeof createEmulatorEnv>>;
@@ -73,6 +73,14 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
       data: item.data(),
     }));
     expect(after).toEqual(before);
+  });
+
+  it('refuses to run unless the local Emulator and isolated demo project are explicit', () => {
+    vi.stubEnv('FIRESTORE_EMULATOR_HOST', '');
+    vi.stubEnv('GCLOUD_PROJECT', '');
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    expect(() => assertEmulatorOnly()).toThrow(/Emulator-only/);
+    vi.unstubAllEnvs();
   });
 
   it('rejects invalid page sizes before issuing reads', async () => {
