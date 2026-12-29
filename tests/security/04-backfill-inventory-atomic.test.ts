@@ -167,7 +167,7 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
           if (pageIndex === 0 && !added) {
             added = true;
             const now = Timestamp.now();
-            await adminDb.collection('organizations').doc('org-zeta-midscan').set({
+            await adminDb.collection('organizations').doc('org-00-zeta-midscan').set({
               name: 'Zeta Midscan Corp',
               slug: 'ws-zeta-06',
               adminEmail: 'admin-z@zeta.example',
@@ -186,7 +186,7 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
     });
 
     expect(snapshot.consistent).toBe(false);
-    expect(snapshot.driftDetails).toContain('DRIFT_ORG_ADDED:org-zeta-midscan');
+    expect(snapshot.driftDetails).toContain('DRIFT_ORG_ADDED:org-00-zeta-midscan');
 
     // Even if someone tampers `consistent: true` without matching hash, execution rejects
     const forged = { ...snapshot, consistent: true, driftDetected: false, driftDetails: [] };
@@ -290,7 +290,7 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
     expect(orgBData.subscriptionBackfillVersion).toBeUndefined();
   });
 
-  it('COMPATIBILITY: backfilled org admin can still rotate link & redeem voucher via client SDK, but cannot forge backfill fields', async () => {
+  it('COMPATIBILITY: backfilled org admin can update permitted metadata but cannot mutate subscription or backfill fields from the client', async () => {
     const snapshot = await createInventoryPreview(adminDb, PREVIEW_ACTOR, { pageSize: 10 });
     await executeBackfill(adminDb, MIGRATION_ACTOR, snapshot, { runId: 'run-compat-01' });
 
@@ -304,22 +304,25 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
       })
     );
 
-    // Voucher redemption remains compatible on backfilled org
-    const batch = writeBatch(adminA);
-    batch.update(doc(adminA, 'subscriptionVouchers', IDS.voucherAvail), {
-      status: 'redeemed',
-      redeemedAt: serverTimestamp(),
-    });
-    batch.update(doc(adminA, 'organizations', IDS.orgA), {
-      plan: 'annual',
-      subscriptionStatus: 'active',
-      subscriptionExpiresAt: '2028-12-31',
-      maxSites: 25,
-      annualPriceUsd: 900,
-      lastVoucherCode: IDS.voucherAvail,
-      updatedAt: serverTimestamp(),
-    });
-    await assertSucceeds(batch.commit());
+    // Subscription lifecycle is backend-only: clients cannot redeem vouchers or
+    // modify subscription fields directly, including after a Backfill.
+    await assertFails(
+      updateDoc(doc(adminA, 'subscriptionVouchers', IDS.voucherAvail), {
+        status: 'redeemed',
+        redeemedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(
+      updateDoc(doc(adminA, 'organizations', IDS.orgA), {
+        plan: 'annual',
+        subscriptionStatus: 'active',
+        subscriptionExpiresAt: '2028-12-31',
+        maxSites: 25,
+        annualPriceUsd: 900,
+        lastVoucherCode: IDS.voucherAvail,
+        updatedAt: serverTimestamp(),
+      })
+    );
 
     // Client SDK CANNOT tamper with subscriptionExpiresAtTs or subscriptionBackfillVersion directly
     await assertFails(

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { deleteDoc, doc, getDoc, getDocs, collection, setDoc, updateDoc } from 'firebase/firestore';
 import { Timestamp, type Firestore as AdminFirestore } from 'firebase-admin/firestore';
+import { appendSystemAuditEvent } from '../../server/backfill/auditLog';
 import {
   ALLOWED_EMULATOR_PROJECT_ID,
   attemptDeleteAuditLog,
@@ -215,6 +216,28 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
         eventId: 'forged-event',
       })
     );
+  });
+
+  it('AUD-01 [SERIALIZATION]: omits undefined values recursively from durable audit details', async () => {
+    const runId = 'run-audit-undefined-details';
+    await appendSystemAuditEvent(adminDb, {
+      runId,
+      eventType: 'INVENTORY_PREVIEW_GENERATED',
+      actorId: PREVIEW_READER.actorId,
+      actorRole: PREVIEW_READER.role,
+      manifestHash: 'manifest-test-hash',
+      outcome: 'SERIALIZATION_TEST',
+      details: {
+        omitted: undefined,
+        nested: {
+          retained: 'value',
+          omitted: undefined,
+        },
+      },
+    });
+
+    const [event] = await readAuditLogs(adminDb, AUDIT_READER, runId);
+    expect(event.details).toEqual({ nested: { retained: 'value' } });
   });
 
   it('AUD-01 [POSITIVE & NEGATIVE]: records durable audit log with metadata and blocks modification/deletion by executors', async () => {

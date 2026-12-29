@@ -24,6 +24,22 @@ export interface NewAuditEventInput {
   details?: Record<string, unknown>;
 }
 
+function stripUndefinedDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => item === undefined ? null : stripUndefinedDeep(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype === Object.prototype || prototype === null) {
+      const cleanEntries = Object.entries(value as Record<string, unknown>)
+        .filter(([, item]) => item !== undefined)
+        .map(([key, item]) => [key, stripUndefinedDeep(item)]);
+      return Object.fromEntries(cleanEntries);
+    }
+  }
+  return value;
+}
+
 function buildAuditDoc(input: NewAuditEventInput): {
   eventId: string;
   payload: Record<string, unknown>;
@@ -49,7 +65,7 @@ function buildAuditDoc(input: NewAuditEventInput): {
     payload.targetOrgIds = [...input.targetOrgIds];
   }
   if (input.details !== undefined) {
-    payload.details = input.details;
+    payload.details = stripUndefinedDeep(input.details) as Record<string, unknown>;
   }
 
   return { eventId, payload };

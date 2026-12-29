@@ -156,7 +156,9 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'name', 'slug', 'accessCode', 'metricId', 'adminEmail', 'country', 'phone',
           'plan', 'subscriptionStatus', 'subscriptionStartsAt', 'subscriptionExpiresAt',
-          'maxSites', 'annualPriceUsd', 'subscriptionAccessUntil', 'termsAcceptedAt', 'termsVersion', 'lastVoucherCode',
+          'maxSites', 'annualPriceUsd', 'subscriptionAccessUntil',
+          'subscriptionStartsAtTs', 'subscriptionExpiresAtTs', 'subscriptionBackfillVersion',
+          'termsAcceptedAt', 'termsVersion', 'lastVoucherCode',
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && isStr(data.name, 2, 140)
@@ -173,6 +175,13 @@ service cloud.firestore {
         && data.maxSites is int && data.maxSites >= 1 && data.maxSites <= 500
         && isOptNum(data, 'annualPriceUsd')
         && (!('subscriptionAccessUntil' in data) || data.subscriptionAccessUntil is timestamp)
+        && (!('subscriptionStartsAtTs' in data) || data.subscriptionStartsAtTs is timestamp)
+        && (!('subscriptionExpiresAtTs' in data) || data.subscriptionExpiresAtTs is timestamp)
+        && (!('subscriptionBackfillVersion' in data) || (
+          data.subscriptionBackfillVersion is int
+          && data.subscriptionBackfillVersion >= 1
+          && data.subscriptionBackfillVersion <= 100
+        ))
         && (!('termsAcceptedAt' in data) || data.termsAcceptedAt is timestamp)
         && isOptStr(data, 'termsVersion', 30)
         && isOptStr(data, 'lastVoucherCode', 64)
@@ -1123,6 +1132,20 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(backupId) && isValidId(chunkId) && isOrgAdmin(get(/databases/$(database)/documents/backups/$(backupId)).data.orgId);
       }
+    }
+
+    // Admin-SDK-only Subscription Backfill state and immutable audit records.
+    // Explicitly deny all client SDK access; trusted server authorization is enforced
+    // separately through the dedicated Emulator-guarded Admin SDK module.
+    match /backfillRuns/{runId} {
+      allow read, write: if false;
+      match /items/{orgId} {
+        allow read, write: if false;
+      }
+    }
+
+    match /backfillAuditLogs/{eventId} {
+      allow read, write: if false;
     }
 
     match /activityLog/{logId} {
