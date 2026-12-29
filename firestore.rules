@@ -87,14 +87,14 @@ service cloud.firestore {
     }
 
     // Risk-update authorization uses one profile/org snapshot instead of
-    // recursively evaluating isOrgAdmin() and hasOrgSiteAccess() branches.
+    // repeatedly evaluating nested isOrgAdmin() and hasOrgSiteAccess() branches.
     // Keep the role, active-subscription, site-scope, and field allowlist
     // checks in one bounded expression path.
     function canUpdateRisk(existingRisk, incomingRisk) {
       let profilePath = /databases/$(database)/documents/users/$(request.auth.uid);
       let organizationPath = /databases/$(database)/documents/organizations/$(existingRisk.orgId);
       let hasProfile = exists(profilePath);
-      let hasOrganization = exists(organizationPath);
+      let hasOrganization = existingRisk.orgId is string && exists(organizationPath);
       let profileData = hasProfile ? get(profilePath).data : {};
       let organizationData = hasOrganization ? get(organizationPath).data : {};
       let activeTenantProfile = isVerified()
