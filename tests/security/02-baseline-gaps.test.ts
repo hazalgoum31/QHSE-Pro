@@ -107,6 +107,8 @@ describe('Phase 1 — Privileged Subscription Writes Denied to Clients', () => {
     });
 
     const expiredAdmin = authedDb(testEnv, IDENTITIES.expiredOrgCAdmin);
+    // Keep the organization's own subscription metadata readable so renewal remains possible.
+    await assertSucceeds(getDoc(doc(expiredAdmin, 'organizations', IDS.orgCExpired)));
     await assertFails(getDoc(doc(expiredAdmin, 'risks', IDS.riskC1)));
     await assertFails(
       updateDoc(doc(expiredAdmin, 'risks', IDS.riskC1), {
