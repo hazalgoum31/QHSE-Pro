@@ -66,8 +66,9 @@ Preview itself needs no rollback because it performs no writes. A future migrati
 - `functions/src/index.ts:createSelfServiceOrganization`: trusted transaction creates an organization with both expiry fields.
 - `functions/src/index.ts:redeemSubscriptionVoucher`: trusted transaction updates status, expiry and access deadline together.
 - `src/lib/firestoreService.ts:createSelfServiceOrganization`: callable wrapper only; no direct organization write.
-- `src/lib/firestoreService.ts:redeemSubscriptionVoucher`: callable wrapper; inspect its full implementation as part of release review.
+- `src/lib/firestoreService.ts:redeemSubscriptionVoucher`: callable wrapper only; it invokes the trusted callable and performs no direct Firestore organization write.
 - `src/lib/firestoreService.ts:rotateOrgSecretLink`: client batch updates organization slug/access metadata only; it does not write subscription fields.
-- `firestore.rules`: organization validation accepts the server-managed field but client updates must not mutate subscription fields.
+- `src/lib/firestoreService.ts`: the inspected organization write sites contain no client-side writes to `subscriptionStatus`, `subscriptionExpiresAt`, or `subscriptionAccessUntil`.
+- `firestore.rules`: organization create is denied to clients; client updates are restricted to name/slug/access metadata and timestamps, excluding all subscription fields.
 
 Any additional writer discovered by repository-wide search must be classified before a future migration. No production inventory is possible from source code alone.
