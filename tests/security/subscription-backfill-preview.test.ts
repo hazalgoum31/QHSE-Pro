@@ -6,7 +6,10 @@ import {
   createEmulatorEnv,
   seedBaselineFixtures,
 } from './emulatorHelpers';
-import { buildSubscriptionBackfillPreview } from '../../src/lib/subscriptionBackfillPreview';
+import {
+  buildSubscriptionBackfillPreview,
+  type SubscriptionBackfillInput,
+} from '../../src/lib/subscriptionBackfillPreview';
 
 let testEnv: RulesTestEnvironment;
 const AS_OF = '2026-12-29';
@@ -47,13 +50,20 @@ beforeEach(async () => {
 
 describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => {
   it('classifies missing fields and computes UTC deadlines without extending expired subscriptions', async () => {
-    let docs: Array<{ id: string; [key: string]: unknown }> = [];
+    let docs: SubscriptionBackfillInput[] = [];
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       const snapshot = await getDocs(collection(asFirestore(ctx), 'organizations'));
-      docs = snapshot.docs.map((item) => ({
-        id: item.id,
-        ...item.data(),
-      }));
+      docs = snapshot.docs.map((item) => {
+        const data = item.data();
+        return {
+          id: item.id,
+          subscriptionStatus: data.subscriptionStatus,
+          subscriptionExpiresAt: data.subscriptionExpiresAt,
+          ...(Object.prototype.hasOwnProperty.call(data, 'subscriptionAccessUntil')
+            ? { subscriptionAccessUntil: data.subscriptionAccessUntil }
+            : {}),
+        };
+      });
     });
 
     const preview = buildSubscriptionBackfillPreview(docs, AS_OF);
@@ -85,7 +95,14 @@ describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => 
       }));
     });
 
-    const input = before.map(({ id, data }) => ({ id, ...data }));
+    const input: SubscriptionBackfillInput[] = before.map(({ id, data }) => ({
+      id,
+      subscriptionStatus: data.subscriptionStatus,
+      subscriptionExpiresAt: data.subscriptionExpiresAt,
+      ...(Object.prototype.hasOwnProperty.call(data, 'subscriptionAccessUntil')
+        ? { subscriptionAccessUntil: data.subscriptionAccessUntil }
+        : {}),
+    }));
     buildSubscriptionBackfillPreview(input, AS_OF);
 
     let after: StoredOrganization[] = [];
