@@ -44,6 +44,8 @@ export interface Organization extends BaseDoc {
   subscriptionStatus: SubscriptionStatus;
   subscriptionStartsAt: string;
   subscriptionExpiresAt: string;
+  /** Server-enforced exclusive UTC deadline; access is allowed only before this timestamp. */
+  subscriptionAccessUntil?: Timestamp;
   maxSites: number;
   annualPriceUsd?: number;
   termsAcceptedAt?: Timestamp | string;
