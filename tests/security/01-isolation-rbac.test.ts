@@ -90,6 +90,40 @@ describe('Phase 0 — Multi-Tenant Isolation, Site RBAC & Dirty Dozen Baseline',
     );
   });
 
+  it('allows an assigned site manager to update an allowed risk review field', async () => {
+    const mgr = authedDb(testEnv, IDENTITIES.orgASiteManager1);
+
+    await assertSucceeds(
+      updateDoc(doc(mgr, 'risks', IDS.riskA1), {
+        reviewNote: 'Stage 7 permitted review update',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    const updatedRisk = await getDoc(doc(mgr, 'risks', IDS.riskA1));
+    if (!updatedRisk.exists()) throw new Error('Risk fixture unexpectedly missing.');
+    if (updatedRisk.get('reviewNote') !== 'Stage 7 permitted review update') {
+      throw new Error('Allowed reviewNote update was not persisted.');
+    }
+  });
+
+  it('denies a site manager from archiving an active risk', async () => {
+    const mgr = authedDb(testEnv, IDENTITIES.orgASiteManager1);
+
+    await assertFails(
+      updateDoc(doc(mgr, 'risks', IDS.riskA1), {
+        status: 'archived',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    const unchangedRisk = await getDoc(doc(mgr, 'risks', IDS.riskA1));
+    if (!unchangedRisk.exists()) throw new Error('Risk fixture unexpectedly missing.');
+    if (unchangedRisk.get('status') !== 'active') {
+      throw new Error('Denied archive request changed the risk status.');
+    }
+  });
+
   it('blocks pending and suspended users from accessing tenant data', async () => {
     const pendingDb = authedDb(testEnv, IDENTITIES.orgAPendingUser);
     const suspendedDb = authedDb(testEnv, IDENTITIES.orgASuspendedUser);
@@ -145,23 +179,6 @@ describe('Phase 0 — Multi-Tenant Isolation, Site RBAC & Dirty Dozen Baseline',
         status: 'verified',
         verifiedBy: 'Alpha Admin',
         effective: true,
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    // Positive control: the assigned site manager may edit an allowed review field.
-    await assertSucceeds(
-      updateDoc(doc(mgr, 'risks', IDS.riskA1), {
-        reviewNote: 'Stage 7 permitted review update',
-        updatedAt: serverTimestamp(),
-      })
-    );
-
-    // #10 Unauthorized risk archival by site manager remains denied.
-    // The paired positive control ensures the denial is not caused by rule-evaluation exhaustion.
-    await assertFails(
-      updateDoc(doc(mgr, 'risks', IDS.riskA1), {
-        status: 'archived',
         updatedAt: serverTimestamp(),
       })
     );
