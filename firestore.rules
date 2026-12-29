@@ -49,8 +49,20 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function hasActiveSubscription() {
+      let orgId = myProfile().orgId;
+      let orgPath = /databases/$(database)/documents/organizations/$(orgId);
+      return orgId is string
+        && exists(orgPath)
+        && get(orgPath).data.subscriptionStatus in ['active', 'trial']
+        && get(orgPath).data.subscriptionAccessUntil is timestamp
+        && request.time < get(orgPath).data.subscriptionAccessUntil;
+    }
+
     function hasActiveProfile() {
-      return profileExists() && myProfile().status == 'active';
+      return profileExists()
+        && myProfile().status == 'active'
+        && hasActiveSubscription();
     }
 
     function isOrgMember(orgId) {
