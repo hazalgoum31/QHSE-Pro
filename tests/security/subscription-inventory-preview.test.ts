@@ -5,19 +5,16 @@ import { assertEmulatorOnly, initializeEmulatorInventoryDb, readOrganizationInve
 
 const PROJECT_ID = 'demo-qhse-pro-security-test';
 let testEnv: Awaited<ReturnType<typeof createEmulatorEnv>>;
-let adminDb: Awaited<ReturnType<typeof initializeEmulatorInventoryDb>>['db'];
-let deleteAdminApp: (() => Promise<void>) | undefined;
+let adminClient: ReturnType<typeof initializeEmulatorInventoryDb>;
 
 beforeAll(async () => {
   testEnv = await createEmulatorEnv();
-  const adminClient = initializeEmulatorInventoryDb(PROJECT_ID, 'subscription-inventory-test');
-  adminDb = adminClient.db;
-  deleteAdminApp = adminClient.deleteApp;
+  adminClient = initializeEmulatorInventoryDb(PROJECT_ID, 'subscription-inventory-test');
 });
 
 afterAll(async () => {
   await testEnv?.cleanup();
-  await deleteAdminApp?.();
+  await adminClient?.deleteApp();
 });
 
 beforeEach(async () => {
@@ -37,7 +34,7 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
       }
     });
 
-    const rows = await readOrganizationInventory(adminDb, { asOfDate: '2026-12-29', pageSize: 2 });
+    const rows = await readOrganizationInventory(adminClient, { asOfDate: '2026-12-29', pageSize: 2 });
     const ids = rows.map((row) => row.id);
     expect(ids).toHaveLength(6);
     expect(ids).toEqual([...ids].sort());
@@ -47,7 +44,7 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
   });
 
   it('returns an empty inventory for an empty organizations collection', async () => {
-    await expect(readOrganizationInventory(adminDb, {
+    await expect(readOrganizationInventory(adminClient, {
       asOfDate: '2026-12-29',
       pageSize: 2,
     })).resolves.toEqual([]);
@@ -55,15 +52,15 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
 
   it('does not mutate organization documents while reading inventory', async () => {
     await seedBaselineFixtures(testEnv);
-    const beforeSnapshot = await adminDb.collection('organizations').get();
+    const beforeSnapshot = await adminClient.db.collection('organizations').get();
     const before = beforeSnapshot.docs.map((item) => ({
       id: item.id,
       data: item.data(),
     }));
 
-    await readOrganizationInventory(adminDb, { asOfDate: '2026-12-29', pageSize: 1 });
+    await readOrganizationInventory(adminClient, { asOfDate: '2026-12-29', pageSize: 1 });
 
-    const afterSnapshot = await adminDb.collection('organizations').get();
+    const afterSnapshot = await adminClient.db.collection('organizations').get();
     const after = afterSnapshot.docs.map((item) => ({
       id: item.id,
       data: item.data(),
@@ -79,8 +76,15 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
     vi.unstubAllEnvs();
   });
 
+  it('rejects a raw Admin Firestore instance that bypasses the Emulator client factory', async () => {
+    await expect(readOrganizationInventory(
+      adminClient.db as unknown as Parameters<typeof readOrganizationInventory>[0],
+      { asOfDate: '2026-12-29', pageSize: 1 }
+    )).rejects.toThrow(/factory-created Emulator client/);
+  });
+
   it('rejects invalid page sizes before issuing reads', async () => {
-    await expect(readOrganizationInventory(adminDb, {
+    await expect(readOrganizationInventory(adminClient, {
       asOfDate: '2026-12-29',
       pageSize: 0,
     })).rejects.toThrow(/pageSize/);
