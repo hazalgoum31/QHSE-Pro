@@ -21,13 +21,13 @@ import {
 } from './emulatorHelpers';
 
 /**
- * PHASE 0 BASELINE CHARACTERIZATION TESTS
+ * PHASE 1 REGRESSION TESTS
  *
  * These tests intentionally document and prove the CURRENT security gaps (SEC-01 .. SEC-09)
- * against the untouched Phase 0 `firestore.rules`.
+ * against the hardened Phase 1 `firestore.rules`.
  *
- * In Phase 1 & Phase 2, every `assertSucceeds` marked with `BASELINE GAP` below MUST flip to
- * `assertFails` (or be handled exclusively via Cloud Functions) before production release.
+ * The previously documented privileged client writes must now fail; the trusted backend
+ * callable operations are intentionally exercised in a separate integration test suite.
  */
 let testEnv: RulesTestEnvironment;
 
@@ -44,12 +44,12 @@ beforeEach(async () => {
   await seedBaselineFixtures(testEnv);
 });
 
-describe('Phase 0 Baseline — Documented Security Gaps (Expected to Flip to Denied in Phase 1/2)', () => {
+describe('Phase 1 — Privileged Subscription Writes Denied to Clients', () => {
   it('SEC-01 [CRITICAL GAP]: verified outsider can currently write/overwrite tenantMetrics directly', async () => {
     const outsider = authedDb(testEnv, IDENTITIES.outsiderVerified);
 
-    // BASELINE GAP: currently succeeds; Phase 1 MUST assertFails after backend migration
-    await assertSucceeds(
+    // BASELINE GAP: must remain denied; backend is the only authorized writer
+    await assertFails(
       setDoc(doc(outsider, 'tenantMetrics', IDS.metricA), {
         plan: 'enterprise',
         subscriptionStatus: 'active',
@@ -64,8 +64,8 @@ describe('Phase 0 Baseline — Documented Security Gaps (Expected to Flip to Den
   it('SEC-02a [CRITICAL GAP]: verified outsider can burn an available voucher without renewing any org', async () => {
     const outsider = authedDb(testEnv, IDENTITIES.outsiderVerified);
 
-    // BASELINE GAP: currently succeeds standalone; Phase 1 MUST assertFails (Backend-only)
-    await assertSucceeds(
+    // BASELINE GAP: must remain denied; standalone voucher redemption is prohibited
+    await assertFails(
       updateDoc(doc(outsider, 'subscriptionVouchers', IDS.voucherAvail), {
         status: 'redeemed',
         redeemedAt: serverTimestamp(),
@@ -91,8 +91,8 @@ describe('Phase 0 Baseline — Documented Security Gaps (Expected to Flip to Den
       updatedAt: serverTimestamp(),
     });
 
-    // BASELINE GAP: currently succeeds; Phase 1 MUST assertFails (Backend Transaction only)
-    await assertSucceeds(batch.commit());
+    // BASELINE GAP: must remain denied; subscription changes require the backend transaction
+    await assertFails(batch.commit());
   });
 
   it('SEC-03 [CRITICAL GAP]: user of an expired organization can still read and write operational data via API', async () => {
@@ -111,8 +111,8 @@ describe('Phase 0 Baseline — Documented Security Gaps (Expected to Flip to Den
   it('SEC-04 [HIGH GAP]: self-service trial org creation does not enforce 120-day expiry in rules', async () => {
     const outsider = authedDb(testEnv, IDENTITIES.outsiderVerified);
 
-    // BASELINE GAP: currently succeeds with 2099 expiry; Phase 1 MUST move to Cloud Function
-    await assertSucceeds(
+    // BASELINE GAP: must remain denied; organization onboarding is backend-only
+    await assertFails(
       setDoc(doc(outsider, 'organizations', 'org-trial-forever'), {
         name: 'Forever Trial Corp',
         slug: 'ws-forever-01',

@@ -14,6 +14,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import {
   BACKUP_COLLECTIONS,
   type ActivityLog,
@@ -51,7 +52,7 @@ import {
   type UserRole,
   type UserStatus,
 } from '../types/qhse';
-import { auth, db, generateDocId, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, functions, generateDocId, handleFirestoreError, OperationType } from './firebase';
 import { isPlatformOwnerEmail } from './rbac';
 import { computeReductionPct, computeRiskScore, todayIso } from './riskUtils';
 
@@ -222,39 +223,14 @@ export async function createSubscriptionVouchers(input: {
   annualPriceUsd: number;
   count: number;
 }): Promise<string[]> {
-  const qty = Math.max(1, Math.min(10, Math.round(Number(input.count || 1))));
-  const maxSites = Math.max(1, Math.min(500, Math.round(Number(input.maxSites || 10))));
-  const durationDays = Math.max(1, Math.min(1825, Math.round(Number(input.durationDays || 365))));
-  const annualPriceUsd = Math.max(0, Number(input.annualPriceUsd || 0));
-
-  const codes: string[] = [];
-  const batch = writeBatch(db);
-  for (let i = 0; i < qty; i++) {
-    const code = generateVoucherCode();
-    codes.push(code);
-    batch.set(doc(db, 'subscriptionVouchers', code), {
-      plan: input.plan,
-      maxSites,
-      durationDays,
-      annualPriceUsd,
-      status: 'available',
-      createdAt: serverTimestamp(),
-    });
-  }
-  try {
-    await batch.commit();
-    return codes;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, 'subscriptionVouchers');
-  }
+  const call = httpsCallable<typeof input, { codes: string[] }>(functions, 'createSubscriptionVouchers');
+  const result = await call(input);
+  return result.data.codes;
 }
 
 export async function deleteVoucher(code: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, 'subscriptionVouchers', code));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `subscriptionVouchers/${code}`);
-  }
+  const call = httpsCallable<{ code: string }, { deleted: boolean }>(functions, 'deleteSubscriptionVoucher');
+  await call({ code });
 }
 
 export async function loadPlatformUpdates(): Promise<PlatformUpdate[]> {
@@ -398,128 +374,14 @@ export async function createSelfServiceOrganization(
     phone?: string;
     expectedSites?: number;
   },
-  existingProfile?: UserProfile | null
+  _existingProfile?: UserProfile | null
 ): Promise<{ organization: Organization; profile: UserProfile }> {
-  const user = auth.currentUser;
-  if (!user || !user.email) throw new Error('Not authenticated');
-  const email = user.email.toLowerCase();
-  const orgId = `org-${randomChars(10, 'abcdefghjkmnpqrstuvwxyz23456789')}`;
-  const slug = generateSecretSlug();
-  const accessCode = generateAccessCode();
-  const metricId = generateDocId('mtr');
-  const startsAt = todayIso();
-  const expiresAt = addDaysIso(120, startsAt);
-  const maxSites = Math.max(1, Math.min(10, Math.round(Number(input.expectedSites || 5))));
-  const orgName = input.name.trim().slice(0, 140);
-
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'organizations', orgId), {
-    name: orgName,
-    slug,
-    accessCode,
-    metricId,
-    adminEmail: email,
-    country: (input.country || '').trim().slice(0, 80),
-    phone: (input.phone || '').trim().slice(0, 40),
-    plan: 'trial',
-    subscriptionStatus: 'trial',
-    subscriptionStartsAt: startsAt,
-    subscriptionExpiresAt: expiresAt,
-    maxSites,
-    annualPriceUsd: 0,
-    termsAcceptedAt: serverTimestamp(),
-    termsVersion: CURRENT_TERMS_VERSION,
-    ownerId: user.uid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'orgDirectory', slug), {
-    orgId,
-    name: orgName,
-    slug,
-    active: true,
-    updatedAt: serverTimestamp(),
-  });
-
-  // Strictly anonymous metric for platform owner counts (no name, email, slug, orgId, or accessCode)
-  batch.set(doc(db, 'tenantMetrics', metricId), {
-    plan: 'trial',
-    subscriptionStatus: 'trial',
-    expiresAt,
-    maxSites,
-    annualPriceUsd: 0,
-    updatedAt: serverTimestamp(),
-  });
-
-  const displayName = (existingProfile?.displayName || user.displayName || email.split('@')[0] || 'Admin').slice(0, 120);
-  if (existingProfile) {
-    batch.update(doc(db, 'users', user.uid), {
-      orgId,
-      role: 'admin',
-      status: 'active',
-      jobTitle: 'QHSE Organization Admin',
-      siteIds: [],
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    batch.set(doc(db, 'users', user.uid), {
-      orgId,
-      email: email.slice(0, 160),
-      displayName,
-      jobTitle: 'QHSE Organization Admin',
-      role: 'admin',
-      status: 'active',
-      siteIds: [],
-      ownerId: user.uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `organizations/${orgId}`);
-  }
-
-  const organization: Organization = {
-    id: orgId,
-    name: orgName,
-    slug,
-    accessCode,
-    metricId,
-    adminEmail: email,
-    country: (input.country || '').trim().slice(0, 80),
-    phone: (input.phone || '').trim().slice(0, 40),
-    plan: 'trial',
-    subscriptionStatus: 'trial',
-    subscriptionStartsAt: startsAt,
-    subscriptionExpiresAt: expiresAt,
-    maxSites,
-    annualPriceUsd: 0,
-    termsAcceptedAt: todayIso(),
-    termsVersion: CURRENT_TERMS_VERSION,
-    ownerId: user.uid,
-    createdAt: todayIso(),
-    updatedAt: todayIso(),
-  };
-
-  const profile: UserProfile = {
-    id: user.uid,
-    orgId,
-    email: email.slice(0, 160),
-    displayName,
-    jobTitle: 'QHSE Organization Admin',
-    role: 'admin',
-    status: 'active',
-    siteIds: [],
-    ownerId: user.uid,
-    createdAt: existingProfile?.createdAt || todayIso(),
-    updatedAt: todayIso(),
-  };
-
-  return { organization, profile };
+  const call = httpsCallable<typeof input, { organization: Organization; profile: UserProfile }>(
+    functions,
+    'createSelfServiceOrganization'
+  );
+  const result = await call(input);
+  return result.data;
 }
 
 export async function rotateOrgSecretLink(org: Organization): Promise<{
@@ -579,90 +441,20 @@ export async function redeemSubscriptionVoucher(
   annualPriceUsd: number;
   metricId: string;
 }> {
-  const code = rawCode.trim().toUpperCase();
-  if (!code || !/^[A-Z0-9-]+$/.test(code)) {
-    throw new Error('INVALID_VOUCHER');
-  }
-
-  const vSnap = await getDoc(doc(db, 'subscriptionVouchers', code));
-  if (!vSnap.exists()) {
-    throw new Error('VOUCHER_NOT_FOUND');
-  }
-  const voucher = vSnap.data() as Omit<SubscriptionVoucher, 'id'>;
-  if (voucher.status !== 'available') {
-    throw new Error('VOUCHER_ALREADY_USED');
-  }
-
-  const baseDate = org.subscriptionExpiresAt && org.subscriptionExpiresAt >= todayIso() ? org.subscriptionExpiresAt : todayIso();
-  const newExpiry = addDaysIso(voucher.durationDays || 365, baseDate);
-  const newSlug = generateSecretSlug();
-  const newAccessCode = generateAccessCode();
-  const metricId = org.metricId || generateDocId('mtr');
-
-  let oldDirExists = false;
-  if (org.slug && org.slug !== newSlug) {
-    try {
-      const oldSnap = await getDoc(doc(db, 'orgDirectory', org.slug));
-      oldDirExists = oldSnap.exists();
-    } catch {
-      oldDirExists = false;
+  const call = httpsCallable<
+    { orgId: string; code: string },
+    {
+      newSlug: string;
+      newAccessCode: string;
+      newExpiry: string;
+      plan: SubscriptionPlan;
+      maxSites: number;
+      annualPriceUsd: number;
+      metricId: string;
     }
-  }
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'subscriptionVouchers', code), {
-    status: 'redeemed',
-    redeemedAt: serverTimestamp(),
-  });
-
-  if (oldDirExists) {
-    batch.delete(doc(db, 'orgDirectory', org.slug));
-  }
-
-  batch.set(doc(db, 'orgDirectory', newSlug), {
-    orgId: org.id,
-    name: org.name,
-    slug: newSlug,
-    active: true,
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.update(doc(db, 'organizations', org.id), {
-    plan: voucher.plan,
-    subscriptionStatus: 'active',
-    subscriptionExpiresAt: newExpiry,
-    maxSites: voucher.maxSites,
-    annualPriceUsd: voucher.annualPriceUsd,
-    lastVoucherCode: code,
-    slug: newSlug,
-    accessCode: newAccessCode,
-    metricId,
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'tenantMetrics', metricId), {
-    plan: voucher.plan,
-    subscriptionStatus: 'active',
-    expiresAt: newExpiry,
-    maxSites: voucher.maxSites,
-    annualPriceUsd: voucher.annualPriceUsd,
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await batch.commit();
-    return {
-      newSlug,
-      newAccessCode,
-      newExpiry,
-      plan: voucher.plan,
-      maxSites: voucher.maxSites,
-      annualPriceUsd: voucher.annualPriceUsd,
-      metricId,
-    };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `organizations/${org.id}`);
-  }
+  >(functions, 'redeemSubscriptionVoucher');
+  const result = await call({ orgId: org.id, code: rawCode });
+  return result.data;
 }
 
 // ---- Auth & Tenant Profile Bootstrap ----

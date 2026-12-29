@@ -606,40 +606,18 @@ service cloud.firestore {
         existing().adminEmail == request.auth.token.email
       );
       allow list: if false;
-      allow create: if isValidId(orgId) && isVerified() && isValidOrganization(incoming())
-        && incoming().ownerId == request.auth.uid
-        && incoming().adminEmail == request.auth.token.email
-        && incoming().plan == 'trial'
-        && incoming().subscriptionStatus == 'trial'
-        && incoming().maxSites <= 10
-        && ('termsAcceptedAt' in incoming())
-        && incoming().termsAcceptedAt == request.time
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+      // Organization onboarding is performed by the trusted callable backend.
+      allow create: if false;
       allow update: if isValidId(orgId) && isVerified() && isValidOrganization(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().adminEmail == existing().adminEmail
         && incoming().updatedAt == request.time
         && (isOrgAdmin(orgId) || existing().adminEmail == request.auth.token.email)
-        && (
-          // Profile / secret link rotation (subscription fields unchanged)
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'slug', 'accessCode', 'country', 'phone', 'metricId', 'updatedAt'
-          ]) ||
-          // Atomic voucher redemption to activate/renew annual subscription
-          (
-            'lastVoucherCode' in incoming()
-            && isValidId(incoming().lastVoucherCode)
-            && incoming().lastVoucherCode != existing().get('lastVoucherCode', '')
-            && exists(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode))
-            && get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.status == 'available'
-            && getAfter(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.status == 'redeemed'
-            && incoming().plan == get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.plan
-            && incoming().maxSites == get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.maxSites
-            && incoming().subscriptionStatus == 'active'
-          )
-        );
+        // Subscription fields can only be changed by trusted backend functions.
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'slug', 'accessCode', 'country', 'phone', 'metricId', 'updatedAt'
+        ]);
       allow delete: if false;
     }
 
@@ -661,27 +639,17 @@ service cloud.firestore {
     match /tenantMetrics/{metricId} {
       allow get: if isValidId(metricId) && isPlatformOwner();
       allow list: if isPlatformOwner();
-      allow create: if isValidId(metricId) && isVerified() && isValidTenantMetric(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(metricId) && isVerified() && isValidTenantMetric(incoming())
-        && incoming().updatedAt == request.time;
+      // No client, including Platform Owner, may write anonymous tenant metrics.
+      allow create, update: if false;
       allow delete: if false;
     }
 
     // Anonymous one-time activation vouchers
     match /subscriptionVouchers/{code} {
-      allow get: if isValidId(code) && isVerified();
+      // Voucher reads and lifecycle mutations are backend-only, except owner listing.
+      allow get: if isValidId(code) && isPlatformOwner();
       allow list: if isPlatformOwner();
-      allow create: if isValidId(code) && isPlatformOwner() && isValidVoucher(incoming())
-        && incoming().status == 'available'
-        && !('redeemedAt' in incoming())
-        && incoming().createdAt == request.time;
-      allow update: if isValidId(code) && isVerified() && isValidVoucher(incoming())
-        && existing().status == 'available'
-        && incoming().status == 'redeemed'
-        && incoming().redeemedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'redeemedAt']);
-      allow delete: if isValidId(code) && isPlatformOwner() && existing().status == 'available';
+      allow create, update, delete: if false;
     }
 
     // Automatic platform updates broadcast feed (visible to all authenticated subscribers)
