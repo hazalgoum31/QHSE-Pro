@@ -89,7 +89,8 @@ export type BackfillRunStatus =
   | 'COMPLETED'
   | 'ROLLED_BACK'
   | 'ROLLING_BACK'
-  | 'ROLLBACK_COMPLETED';
+  | 'ROLLBACK_COMPLETED'
+  | 'ROLLBACK_PARTIAL';
 
 export type BackfillStopReason =
   | 'CONFLICT_DETECTED'

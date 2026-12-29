@@ -133,11 +133,18 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
     expect(orgBData.subscriptionExpiresAt).toBe('2029-12-31');
     expect(orgBData.lastVoucherCode).toBe('KEY-RENEWED-9999');
 
-    // Second rollback on orgA must return ALREADY_RESTORED idempotently
-    const rb2 = await executeRollback(adminDb, ROLLBACK_EXECUTOR, runId, {
+    // A subset rollback must not mark the whole run complete while other
+    // execution items remain APPLIED; the renewal conflict remains protected.
+    const partialRun = (await adminDb.collection('backfillRuns').doc(runId).get()).data()!;
+    expect(partialRun.status).toBe('ROLLBACK_PARTIAL');
+
+    // Repeating a restored item is idempotent and does not overwrite its pre-image.
+    const rb2 = await resumeRollback(adminDb, ROLLBACK_EXECUTOR, runId, {
       targetOrgIds: [IDS.orgA],
     });
     expect(rb2.results[0].outcome).toBe('ALREADY_RESTORED');
+    const stillPartial = (await adminDb.collection('backfillRuns').doc(runId).get()).data()!;
+    expect(stillPartial.status).toBe('ROLLBACK_PARTIAL');
   });
 
   it('IAM-01 [NEGATIVE]: enforces strict role separation (Preview vs Migration vs Rollback vs Audit) and blocks client SDK access', async () => {
@@ -400,6 +407,43 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
     }
   });
 
+
+  it('RB-04 [PARTIAL ROLLBACK RESUME]: resumes remaining applied items and completes only when none remain', async () => {
+    const recIds = await seedFiveEligibleOrgs();
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 20 });
+    const runId = 'run-rollback-partial-resume';
+    await executeBackfill(adminDb, MIGRATION_EXECUTOR, snapshot, { runId });
+
+    const first = await executeRollback(adminDb, ROLLBACK_EXECUTOR, runId, {
+      targetOrgIds: [recIds[0]],
+    });
+    expect(first.restoredCount).toBe(1);
+
+    const partial = (await adminDb.collection('backfillRuns').doc(runId).get()).data()!;
+    expect(partial.status).toBe('ROLLBACK_PARTIAL');
+
+    // Forward execution remains permanently closed once rollback has started.
+    await expect(resumeBackfill(adminDb, MIGRATION_EXECUTOR, runId)).rejects.toThrow(
+      BackfillRunStateError
+    );
+
+    const resumed = await resumeRollback(adminDb, ROLLBACK_EXECUTOR, runId);
+    expect(resumed.restoredCount).toBeGreaterThan(0);
+
+    const completed = (await adminDb.collection('backfillRuns').doc(runId).get()).data()!;
+    expect(completed.status).toBe('ROLLBACK_COMPLETED');
+    const remaining = await adminDb.collection('backfillRuns').doc(runId).collection('items').get();
+    expect(remaining.docs.filter((d) => d.data().status === 'APPLIED')).toHaveLength(0);
+
+    // A further recovery call is idempotent; already-restored items are not rewritten.
+    const firstItemBefore = (await adminDb.collection('backfillRuns').doc(runId)
+      .collection('items').doc(recIds[0]).get()).data()!;
+    const repeated = await resumeRollback(adminDb, ROLLBACK_EXECUTOR, runId);
+    expect(repeated.alreadyRestoredCount).toBeGreaterThan(0);
+    const firstItemAfter = (await adminDb.collection('backfillRuns').doc(runId)
+      .collection('items').doc(recIds[0]).get()).data()!;
+    expect(firstItemAfter.rolledBackAtIso).toBe(firstItemBefore.rolledBackAtIso);
+  });
 
   it('RB-03 [INTERRUPTED ROLLBACK]: resumes only through the explicit recovery operation', async () => {
     const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 10 });

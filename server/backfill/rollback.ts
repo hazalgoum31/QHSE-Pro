@@ -97,9 +97,26 @@ export async function executeRollback(
     if (current.status === 'RUNNING') {
       throw new BackfillRollbackError('ROLLBACK_DENIED: A running Backfill must stop before rollback can begin.');
     }
-    if (current.status === 'ROLLING_BACK') {
+    if (current.status === 'ROLLING_BACK' || current.status === 'ROLLBACK_PARTIAL') {
       if (!options?.resumeExisting) {
-        throw new BackfillRollbackError('ROLLBACK_IN_PROGRESS: Explicit resumeRollback() is required to recover an interrupted rollback.');
+        throw new BackfillRollbackError('ROLLBACK_IN_PROGRESS: Explicit resumeRollback() is required to recover or continue a partial rollback.');
+      }
+      if (current.status === 'ROLLBACK_PARTIAL') {
+        tx.update(runRef, {
+          status: 'ROLLING_BACK',
+          stateHistory: [
+            ...(current.stateHistory ?? []),
+            {
+              fromStatus: 'ROLLBACK_PARTIAL',
+              toStatus: 'ROLLING_BACK',
+              reason: 'PARTIAL_ROLLBACK_RESUMED',
+              actorId: actor.actorId,
+              actorRole: actor.role,
+              timestampIso: new Date().toISOString(),
+            },
+          ],
+          updatedAtIso: new Date().toISOString(),
+        });
       }
       appendAuditEventInTx(db, tx, {
         runId,
@@ -107,9 +124,9 @@ export async function executeRollback(
         actorId: actor.actorId,
         actorRole: actor.role,
         manifestHash: current.manifestHash,
-        outcome: 'RESUMED',
+        outcome: current.status === 'ROLLBACK_PARTIAL' ? 'PARTIAL_RESUMED' : 'RESUMED',
       });
-      return current;
+      return { ...current, status: 'ROLLING_BACK' };
     }
     if (current.status === 'ROLLBACK_COMPLETED') return current;
     if (current.status !== 'STOPPED' && current.status !== 'FAILED' && current.status !== 'COMPLETED') {
@@ -274,6 +291,15 @@ export async function executeRollback(
   const alreadyRestoredCount = results.filter((r) => r.outcome === 'ALREADY_RESTORED').length;
   const conflictCount = results.filter((r) => r.outcome === 'CONFLICT').length;
 
+  // The run-level state is derived from every persisted execution item, not only
+  // the requested target subset. An APPLIED item means rollback is still pending
+  // (including a protected conflict) and must never be reported as complete.
+  const allItemsAfterRollback = await runRef.collection('items').get();
+  const remainingAppliedCount = allItemsAfterRollback.docs.filter(
+    (doc) => (doc.data() as BackfillExecutionItem).status === 'APPLIED'
+  ).length;
+  const finalStatus = remainingAppliedCount > 0 ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED';
+
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(runRef);
     if (!snap.exists) throw new BackfillRollbackError('RUN_NOT_FOUND: Run disappeared during rollback.');
@@ -281,13 +307,15 @@ export async function executeRollback(
     const nowIso = new Date().toISOString();
     if (current.status === 'ROLLING_BACK') {
       tx.update(runRef, {
-        status: 'ROLLBACK_COMPLETED',
+        status: finalStatus,
         stateHistory: [
           ...(current.stateHistory ?? []),
           {
             fromStatus: 'ROLLING_BACK',
-            toStatus: 'ROLLBACK_COMPLETED',
-            reason: conflictCount > 0 ? 'ROLLBACK_FINISHED_WITH_CONFLICTS' : 'ROLLBACK_FINISHED',
+            toStatus: finalStatus,
+            reason: finalStatus === 'ROLLBACK_PARTIAL'
+              ? 'ROLLBACK_REMAINS_INCOMPLETE'
+              : conflictCount > 0 ? 'ROLLBACK_FINISHED_WITH_CONFLICTS' : 'ROLLBACK_FINISHED',
             actorId: actor.actorId,
             actorRole: actor.role,
             timestampIso: nowIso,
@@ -295,7 +323,7 @@ export async function executeRollback(
         ],
         updatedAtIso: nowIso,
       });
-    } else if (current.status !== 'ROLLBACK_COMPLETED') {
+    } else if (current.status !== finalStatus && current.status !== 'ROLLBACK_COMPLETED') {
       throw new BackfillRollbackError('ROLLBACK_STATE_CONFLICT: Run became "' + current.status + '" before rollback completion.');
     }
     appendAuditEventInTx(db, tx, {
@@ -305,8 +333,10 @@ export async function executeRollback(
       actorRole: actor.role,
       manifestHash: runData.manifestHash,
       targetOrgIds,
-      outcome: conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'COMPLETED',
-      details: { rollbackRunId, restoredCount, notAppliedCount, alreadyRestoredCount, conflictCount },
+      outcome: finalStatus === 'ROLLBACK_PARTIAL'
+        ? 'PARTIAL_REMAINS'
+        : conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'COMPLETED',
+      details: { rollbackRunId, restoredCount, notAppliedCount, alreadyRestoredCount, conflictCount, remainingAppliedCount },
     });
   });
 
