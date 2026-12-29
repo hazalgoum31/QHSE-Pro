@@ -16,6 +16,7 @@ import {
   getEmulatorAdminDb,
   readAuditLogs,
   resumeBackfill,
+  resumeRollback,
   type BackfillActor,
 } from '../../server/backfill';
 import {
@@ -397,6 +398,40 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
       expect(org.subscriptionStartsAtTs).toBeUndefined();
       expect(org.subscriptionExpiresAtTs).toBeUndefined();
     }
+  });
+
+
+  it('RB-03 [INTERRUPTED ROLLBACK]: resumes only through the explicit recovery operation', async () => {
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 10 });
+    const runId = 'run-interrupted-rollback-recovery';
+    await executeBackfill(adminDb, MIGRATION_EXECUTOR, snapshot, { runId });
+
+    const runRef = adminDb.collection('backfillRuns').doc(runId);
+    const before = (await runRef.get()).data()!;
+    await runRef.update({
+      status: 'ROLLING_BACK',
+      stateHistory: [
+        ...before.stateHistory,
+        {
+          fromStatus: 'COMPLETED',
+          toStatus: 'ROLLING_BACK',
+          reason: 'SIMULATED_PROCESS_INTERRUPTION',
+          actorId: ROLLBACK_EXECUTOR.actorId,
+          actorRole: ROLLBACK_EXECUTOR.role,
+          timestampIso: new Date().toISOString(),
+        },
+      ],
+    });
+
+    await expect(
+      executeRollback(adminDb, ROLLBACK_EXECUTOR, runId)
+    ).rejects.toThrow(/resumeRollback/);
+
+    const recovered = await resumeRollback(adminDb, ROLLBACK_EXECUTOR, runId);
+    expect(recovered.restoredCount).toBeGreaterThan(0);
+    const after = (await runRef.get()).data()!;
+    expect(after.status).toBe('ROLLBACK_COMPLETED');
+    expect(after.stateHistory.some((entry: { toStatus: string }) => entry.toStatus === 'ROLLBACK_COMPLETED')).toBe(true);
   });
 
 });

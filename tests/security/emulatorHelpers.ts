@@ -1,4 +1,7 @@
 import { readFileSync } from 'node:fs';
+import { getEmulatorAdminAuth } from '../../server/backfill/emulatorGuard';
+import { resolveBackfillActor } from '../../server/backfill/iam';
+import type { BackfillActor, BackfillRole } from '../../server/backfill/types';
 import { resolve } from 'node:path';
 import {
   assertFails,
@@ -477,4 +480,47 @@ export async function seedBaselineFixtures(testEnv: RulesTestEnvironment): Promi
       createdAt: nowTs,
     });
   });
+}
+
+
+/**
+ * Issues synthetic, server-claimed operator identities through the Auth Emulator
+ * and resolves the resulting signed ID token with the same verifier used by Backfill.
+ */
+export async function createTestBackfillActor(
+  role: BackfillRole,
+  uid: string,
+  email: string
+): Promise<BackfillActor> {
+  const auth = getEmulatorAdminAuth();
+  try {
+    await auth.getUser(uid);
+    await auth.updateUser(uid, { email, emailVerified: true });
+  } catch {
+    await auth.createUser({
+      uid,
+      email,
+      emailVerified: true,
+      displayName: 'Synthetic Backfill Operator',
+    });
+  }
+
+  const customToken = await auth.createCustomToken(uid, { qhseBackfillRole: role });
+  const rawHost = process.env.FIREBASE_AUTH_EMULATOR_HOST || '';
+  const host = rawHost.replace(/^https?:\/\//, '');
+  if (!host) throw new Error('FIREBASE_AUTH_EMULATOR_HOST must be set for Backfill IAM tests.');
+
+  const response = await fetch(
+    'http://' + host + '/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=fake-api-key',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: customToken, returnSecureToken: true }),
+    }
+  );
+  const payload = await response.json() as { idToken?: string; error?: { message?: string } };
+  if (!response.ok || !payload.idToken) {
+    throw new Error('Auth Emulator custom-token exchange failed: ' + (payload.error?.message || response.statusText));
+  }
+  return resolveBackfillActor(payload.idToken);
 }

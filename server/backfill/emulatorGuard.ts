@@ -6,7 +6,7 @@ export const ALLOWED_EMULATOR_PROJECT_ID = 'demo-qhse-pro-security-test';
 export const FORBIDDEN_PRODUCTION_PROJECT_ID = 'gentle-delight-vlcf1';
 
 const LOCAL_EMULATOR_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-const authorizedEmulatorDbs = new WeakSet<object>();
+const authorizedEmulatorDbs = new WeakMap<object, string>();
 
 export class EmulatorGuardError extends Error {
   constructor(message: string) {
@@ -42,7 +42,7 @@ export function assertEmulatorOnly(
   if (!projectId || projectId === FORBIDDEN_PRODUCTION_PROJECT_ID || !projectId.startsWith('demo-')) {
     throw new EmulatorGuardError('Project "' + projectId + '" is rejected. Only isolated demo-* emulator projects are permitted.');
   }
-  if (db && !authorizedEmulatorDbs.has(db as object)) {
+  if (db && authorizedEmulatorDbs.get(db as object) !== projectId) {
     throw new EmulatorGuardError(
       'UNTRUSTED_FIRESTORE_INSTANCE: Only the Firestore instance created by getEmulatorAdminDb() is accepted.'
     );
@@ -65,7 +65,7 @@ function getOrCreateEmulatorAdminApp(projectId: string): App {
 export function getEmulatorAdminDb(projectId: string = ALLOWED_EMULATOR_PROJECT_ID): Firestore {
   assertEmulatorOnly(projectId);
   const db = getFirestore(getOrCreateEmulatorAdminApp(projectId));
-  authorizedEmulatorDbs.add(db as object);
+  authorizedEmulatorDbs.set(db as object, projectId);
   return db;
 }
 

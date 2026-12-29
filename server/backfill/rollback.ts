@@ -71,7 +71,7 @@ export async function executeRollback(
   db: Firestore,
   actor: BackfillActor,
   runId: string,
-  options?: { targetOrgIds?: string[]; projectId?: string }
+  options?: { targetOrgIds?: string[]; projectId?: string; resumeExisting?: boolean }
 ): Promise<ExecuteRollbackResult> {
   assertEmulatorOnly(options?.projectId, db);
   assertAuthorized(actor, 'rollback:execute');
@@ -98,7 +98,18 @@ export async function executeRollback(
       throw new BackfillRollbackError('ROLLBACK_DENIED: A running Backfill must stop before rollback can begin.');
     }
     if (current.status === 'ROLLING_BACK') {
-      throw new BackfillRollbackError('ROLLBACK_IN_PROGRESS: Another rollback already owns this run.');
+      if (!options?.resumeExisting) {
+        throw new BackfillRollbackError('ROLLBACK_IN_PROGRESS: Explicit resumeRollback() is required to recover an interrupted rollback.');
+      }
+      appendAuditEventInTx(db, tx, {
+        runId,
+        eventType: 'ROLLBACK_RESUMED',
+        actorId: actor.actorId,
+        actorRole: actor.role,
+        manifestHash: current.manifestHash,
+        outcome: 'RESUMED',
+      });
+      return current;
     }
     if (current.status === 'ROLLBACK_COMPLETED') return current;
     if (current.status !== 'STOPPED' && current.status !== 'FAILED' && current.status !== 'COMPLETED') {
@@ -300,4 +311,19 @@ export async function executeRollback(
   });
 
   return { runId, rollbackRunId, results, restoredCount, notAppliedCount, alreadyRestoredCount, conflictCount };
+}
+
+
+/**
+ * Recover an interrupted rollback after the run has already entered ROLLING_BACK.
+ * This is deliberately separate from executeRollback so concurrent or accidental
+ * duplicate calls cannot silently take over the rollback lock.
+ */
+export async function resumeRollback(
+  db: Firestore,
+  actor: BackfillActor,
+  runId: string,
+  options?: { targetOrgIds?: string[]; projectId?: string }
+): Promise<ExecuteRollbackResult> {
+  return executeRollback(db, actor, runId, { ...options, resumeExisting: true });
 }

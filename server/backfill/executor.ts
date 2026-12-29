@@ -470,10 +470,9 @@ export async function executeBackfill(
   assertEmulatorOnly(options?.projectId, db);
   assertAuthorized(actor, 'migration:execute');
 
+  const policy = resolveStopPolicy(options?.stopPolicy);
   const runId = options?.runId ?? `run_${Date.now()}_${randomUUID().slice(0, 8)}`;
   const trustedSnapshot = await assertAndLockConsistentManifest(db, actor, snapshot, runId);
-
-  const policy = resolveStopPolicy(options?.stopPolicy);
   const eligibleEntries = trustedSnapshot.entries.filter((e) => e.eligible);
   const runRef = db.collection(BACKFILL_RUNS_COLLECTION).doc(runId);
   const nowIso = new Date().toISOString();
