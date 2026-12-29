@@ -80,6 +80,15 @@ describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => 
     expect(row('preview-invalid-date')?.decision).toBe('MANUAL_REVIEW_INVALID_EXPIRY');
     expect(row('preview-invalid-status')?.decision).toBe('MANUAL_REVIEW_INVALID_STATUS');
     expect(row('preview-already-present')?.decision).toBe('SKIP_ALREADY_PRESENT');
+    expect(row('preview-already-present')?.currentAccessUntil).toBe('PRESENT');
+    expect(row('preview-already-present')?.currentAccessUntilValue).toBe('2028-01-01T00:00:00.000Z');
+    expect(row('preview-active-future')?.currentAccessUntil).toBe('MISSING');
+    expect(row('preview-active-future')?.currentAccessUntilValue).toBeNull();
+    expect(preview.scanned).toBe(docs.length);
+    expect(preview.counts.SKIP_NON_ACCESS_STATUS).toBe(2);
+    expect(preview.counts.MANUAL_REVIEW_INVALID_EXPIRY).toBe(1);
+    expect(preview.counts.MANUAL_REVIEW_INVALID_STATUS).toBe(1);
+
     expect(preview.counts.SET_FUTURE_DEADLINE).toBe(1);
     expect(preview.counts.SET_HISTORICAL_DEADLINE).toBe(1);
   });
