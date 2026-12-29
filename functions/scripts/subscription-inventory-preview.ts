@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getApps, initializeApp } from 'firebase-admin/app';
+import { deleteApp, getApps, initializeApp } from 'firebase-admin/app';
 import {
   FieldPath,
   getFirestore,
@@ -45,7 +45,7 @@ export function initializeEmulatorInventoryDb(
   }
   const app = getApps().find((item) => item.name === appName)
     ?? initializeApp({ projectId }, appName);
-  return { db: getFirestore(app), deleteApp: () => app.delete() };
+  return { db: getFirestore(app), deleteApp: () => deleteApp(app) };
 }
 
 function toInput(snapshot: QueryDocumentSnapshot): SubscriptionBackfillInput {
