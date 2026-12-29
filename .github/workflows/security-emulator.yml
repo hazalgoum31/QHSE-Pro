@@ -2,28 +2,40 @@ name: Security & Rules Emulator Gate
 
 on:
   push:
-    branches: [main]
+    branches:
+      - qhse-pro-development
   pull_request:
-    branches: [main]
+    branches:
+      - qhse-pro-development
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   emulator-security-tests:
     runs-on: ubuntu-latest
+    env:
+      GCLOUD_PROJECT: demo-qhse-pro-security-test
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java 21 for Firestore Emulator
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Install project dependencies & Firebase CLI
+        run: |
+          npm install --no-audit --no-fund
+          npm install -g firebase-tools
 
       - name: Lint Firestore Security Rules
         run: npm run lint:rules
@@ -31,5 +43,15 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Run Firebase Emulator security suite
-        run: npx firebase-tools emulators:exec --only firestore "npx vitest run"
+      - name: Run Firestore Emulator Security Tests (Isolated)
+        run: |
+          mkdir -p reports
+          firebase emulators:exec --project demo-qhse-pro-security-test --only firestore "npx vitest run --reporter=verbose --reporter=junit --outputFile=reports/security-emulator-results.xml"
+
+      - name: Upload Security Test Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-emulator-report
+          path: reports/security-emulator-results.xml
+          if-no-files-found: warn

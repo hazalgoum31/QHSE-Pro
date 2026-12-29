@@ -90,12 +90,16 @@ export const IDS = {
 
 export async function createEmulatorEnv(): Promise<RulesTestEnvironment> {
   const rules = readFileSync(resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080';
+  const [host, portRaw] = emulatorHost.split(':');
+  const port = Number(portRaw) || 8080;
+
   return initializeTestEnvironment({
     projectId: EMULATOR_PROJECT_ID,
     firestore: {
       rules,
-      host: '127.0.0.1',
-      port: 8080,
+      host: host || '127.0.0.1',
+      port,
     },
   });
 }
