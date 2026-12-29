@@ -83,6 +83,25 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
     )).rejects.toThrow(/factory-created Emulator client/);
   });
 
+  it('revalidates the Emulator target for every inventory read', async () => {
+    vi.stubEnv('FIRESTORE_EMULATOR_HOST', '203.0.113.10:8080');
+    try {
+      await expect(readOrganizationInventory(adminClient, {
+        asOfDate: '2026-12-29',
+        pageSize: 1,
+      })).rejects.toThrow(/Emulator-only/);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses to reuse an already initialized Firebase app name', () => {
+    expect(() => initializeEmulatorInventoryDb(
+      PROJECT_ID,
+      'subscription-inventory-test'
+    )).toThrow(/refusing to reuse/);
+  });
+
   it('rejects invalid page sizes before issuing reads', async () => {
     await expect(readOrganizationInventory(adminClient, {
       asOfDate: '2026-12-29',
