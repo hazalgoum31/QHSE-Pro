@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GCLOUD_PROJECT: demo-qhse-pro-security-test
+      FIRESTORE_DATABASE_ID: (default)
+      FUNCTIONS_REGION: us-central1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,7 +53,7 @@ jobs:
       - name: Run Firestore Emulator Security Tests (Isolated)
         run: |
           mkdir -p reports
-          firebase emulators:exec --project demo-qhse-pro-security-test --only firestore "npx vitest run --reporter=verbose --reporter=junit --outputFile=reports/security-emulator-results.xml"
+          firebase emulators:exec --project demo-qhse-pro-security-test --only firestore,auth,functions "npx vitest run --reporter=verbose --reporter=junit --outputFile=reports/security-emulator-results.xml"
 
       - name: Upload Security Test Report
         if: always()
