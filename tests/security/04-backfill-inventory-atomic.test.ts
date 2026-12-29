@@ -158,25 +158,29 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
     expect(orgASnap.data()?.subscriptionBackfillVersion).toBeUndefined();
   });
 
-  it('BF-02 [NEGATIVE]: detects org added mid-pagination and rejects tampered manifestHash', async () => {
+  it('BF-02 [NEGATIVE]: detects org added before pagination cursor (DRIFT_ORG_ADDED) and rejects tampered or inconsistent manifestHash with zero writes', async () => {
     let added = false;
+    const insertedOrgId = 'org-aaa-midscan';
     const snapshot = await createInventoryPreview(adminDb, PREVIEW_ACTOR, {
       pageSize: 2,
+      auditRunId: 'run-bf02-added-midscan',
       hooks: {
         onAfterPageRead: async (pageIndex) => {
+          // Page 0 reads [org-alpha-test, org-beta-test]; inserting org-aaa-midscan places it
+          // BEFORE the already-passed cursor so Pass 1 misses it and Pass 2 catches DRIFT_ORG_ADDED.
           if (pageIndex === 0 && !added) {
             added = true;
             const now = Timestamp.now();
-            await adminDb.collection('organizations').doc('org-zeta-midscan').set({
-              name: 'Zeta Midscan Corp',
-              slug: 'ws-zeta-06',
-              adminEmail: 'admin-z@zeta.example',
+            await adminDb.collection('organizations').doc(insertedOrgId).set({
+              name: 'AAA Midscan Corp',
+              slug: 'ws-aaa-00',
+              adminEmail: 'admin-aaa@aaa.example',
               plan: 'trial',
               subscriptionStatus: 'trial',
               subscriptionStartsAt: '2026-12-01',
               subscriptionExpiresAt: '2027-04-01',
               maxSites: 5,
-              ownerId: 'uid-zeta-admin',
+              ownerId: 'uid-aaa-admin',
               createdAt: now,
               updatedAt: now,
             });
@@ -186,13 +190,29 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
     });
 
     expect(snapshot.consistent).toBe(false);
-    expect(snapshot.driftDetails).toContain('DRIFT_ORG_ADDED:org-zeta-midscan');
+    expect(snapshot.driftDetected).toBe(true);
+    expect(snapshot.entries.some((e) => e.orgId === insertedOrgId)).toBe(false);
+    expect(snapshot.driftDetails).toContain(`DRIFT_ORG_ADDED:${insertedOrgId}`);
+
+    // Direct execution of inconsistent snapshot must fail
+    await expect(
+      executeBackfill(adminDb, MIGRATION_ACTOR, snapshot, { runId: 'run-reject-added-drift' })
+    ).rejects.toThrow(BackfillConsistencyError);
 
     // Even if someone tampers `consistent: true` without matching hash, execution rejects
     const forged = { ...snapshot, consistent: true, driftDetected: false, driftDetails: [] };
     await expect(
       executeBackfill(adminDb, MIGRATION_ACTOR, forged, { runId: 'run-forged-manifest' })
     ).rejects.toThrow(BackfillConsistencyError);
+
+    // Prove ZERO backfill fields were written to any organization on rejection
+    const allOrgsSnap = await adminDb.collection('organizations').get();
+    for (const orgDoc of allOrgsSnap.docs) {
+      const data = orgDoc.data();
+      expect(data.subscriptionBackfillVersion).toBeUndefined();
+      expect(data.subscriptionExpiresAtTs).toBeUndefined();
+      expect(data.subscriptionStartsAtTs).toBeUndefined();
+    }
   });
 
   it('AT-01 [POSITIVE & IDEMPOTENT]: atomic transaction updates orgs + execution records while preserving legacy fields and idempotency', async () => {

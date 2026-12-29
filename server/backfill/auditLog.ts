@@ -24,6 +24,38 @@ export interface NewAuditEventInput {
   details?: Record<string, unknown>;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Recursively strips `undefined` keys from plain objects and `undefined` items
+ * from arrays so Firestore Admin SDK never throws on optional/nested audit fields,
+ * while preserving Firestore FieldValue/Timestamp/Date instances untouched.
+ */
+export function sanitizeFirestoreValue<T>(value: T): T {
+  if (value === undefined || value === null) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => sanitizeFirestoreValue(item)) as unknown as T;
+  }
+  if (isPlainObject(value)) {
+    const cleaned: Record<string, unknown> = {};
+    for (const [key, entryVal] of Object.entries(value)) {
+      if (entryVal !== undefined) {
+        cleaned[key] = sanitizeFirestoreValue(entryVal);
+      }
+    }
+    return cleaned as T;
+  }
+  return value;
+}
+
 function buildAuditDoc(input: NewAuditEventInput): {
   eventId: string;
   payload: Record<string, unknown>;
@@ -46,10 +78,10 @@ function buildAuditDoc(input: NewAuditEventInput): {
     payload.orgId = input.orgId;
   }
   if (input.targetOrgIds !== undefined) {
-    payload.targetOrgIds = [...input.targetOrgIds];
+    payload.targetOrgIds = input.targetOrgIds.filter((id) => id !== undefined);
   }
   if (input.details !== undefined) {
-    payload.details = input.details;
+    payload.details = sanitizeFirestoreValue(input.details);
   }
 
   return { eventId, payload };

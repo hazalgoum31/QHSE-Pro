@@ -4,8 +4,11 @@ import { deleteDoc, doc, getDoc, getDocs, collection, setDoc, updateDoc } from '
 import { Timestamp, type Firestore as AdminFirestore } from 'firebase-admin/firestore';
 import {
   ALLOWED_EMULATOR_PROJECT_ID,
+  appendAuditEventInTx,
+  appendSystemAuditEvent,
   attemptDeleteAuditLog,
   attemptModifyAuditLog,
+  BACKFILL_AUDIT_COLLECTION,
   BackfillAuditImmutableError,
   BackfillAuthorizationError,
   createInventoryPreview,
@@ -345,5 +348,83 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
       (e) => e.eventType === 'ORG_APPLIED' && e.orgId === recIds[0]
     );
     expect(org1AppliedEvents).toHaveLength(1);
+  });
+
+  it('AUD-01 [PHASE B — SANITIZATION & IMMUTABILITY]: strips optional/nested undefined details cleanly on completion, stop, and tx.create()', async () => {
+    const runId = 'run-aud-phase-b';
+    const eventId = await appendSystemAuditEvent(adminDb, {
+      runId,
+      eventType: 'INVENTORY_PREVIEW_GENERATED',
+      actorId: PREVIEW_READER.actorId,
+      actorRole: PREVIEW_READER.role,
+      manifestHash: 'sha256-phase-b',
+      orgId: undefined,
+      targetOrgIds: [IDS.orgA],
+      outcome: 'CONSISTENT',
+      details: {
+        stopReason: undefined,
+        nested: {
+          keep: 'value',
+          drop: undefined,
+          deeper: { ok: 42, omitted: undefined },
+        },
+        items: ['first', undefined, { label: 'second', missing: undefined }],
+      },
+    });
+
+    // Verify tx.create() preserves strict non-overwrite even on same ID in transaction
+    await expect(
+      adminDb.runTransaction(async (tx) => {
+        const ref = adminDb.collection(BACKFILL_AUDIT_COLLECTION).doc(eventId);
+        tx.create(ref, { tampered: true });
+      })
+    ).rejects.toThrow();
+
+    // Verify appendAuditEventInTx works atomically with nested undefined fields
+    const txEventId = await adminDb.runTransaction(async (tx) => {
+      return appendAuditEventInTx(adminDb, tx, {
+        runId,
+        eventType: 'RUN_COMPLETED',
+        actorId: MIGRATION_EXECUTOR.actorId,
+        actorRole: MIGRATION_EXECUTOR.role,
+        manifestHash: 'sha256-phase-b',
+        outcome: 'COMPLETED',
+        details: {
+          stopReason: undefined,
+          stoppedAtOrgId: undefined,
+          appliedCount: 3,
+        },
+      });
+    });
+
+    const events = await readAuditLogs(adminDb, AUDIT_READER, runId);
+    const sysEvt = events.find((e) => e.eventId === eventId);
+    const txEvt = events.find((e) => e.eventId === txEventId);
+
+    expect(sysEvt).toBeDefined();
+    expect('orgId' in sysEvt!).toBe(false);
+    expect(sysEvt?.details).toEqual({
+      nested: { keep: 'value', deeper: { ok: 42 } },
+      items: ['first', { label: 'second' }],
+    });
+
+    expect(txEvt?.eventType).toBe('RUN_COMPLETED');
+    expect(txEvt?.details).toEqual({ appliedCount: 3 });
+
+    // Confirm real RUN_STOPPED log populates stopReason & stoppedAtOrgId while RUN_COMPLETED omits them cleanly
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 10 });
+    await executeBackfill(adminDb, MIGRATION_EXECUTOR, snapshot, {
+      runId: 'run-aud-phase-b-stop',
+      stopPolicy: { maxFailures: 0, batchSize: 10 },
+      hooks: {
+        onSimulateOrgFailure: async (orgId) => {
+          if (orgId === IDS.orgA) throw new Error('FORCED_STOP_AUDIT_CHECK');
+        },
+      },
+    });
+    const stopLogs = await readAuditLogs(adminDb, AUDIT_READER, 'run-aud-phase-b-stop');
+    const stoppedEvt = stopLogs.find((e) => e.eventType === 'RUN_STOPPED');
+    expect(stoppedEvt?.details?.stopReason).toBe('FAILURE_THRESHOLD_EXCEEDED');
+    expect(stoppedEvt?.details?.stoppedAtOrgId).toBe(IDS.orgA);
   });
 });

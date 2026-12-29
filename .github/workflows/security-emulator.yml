@@ -5,10 +5,12 @@ on:
     branches:
       - main
       - qhse-pro-development
+      - qhse-pro-merge-validation
   pull_request:
     branches:
       - main
       - qhse-pro-development
+      - qhse-pro-merge-validation
   workflow_dispatch:
 
 permissions:
