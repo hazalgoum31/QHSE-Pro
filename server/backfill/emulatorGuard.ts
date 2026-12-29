@@ -63,6 +63,9 @@ function getOrCreateEmulatorAdminApp(projectId: string): App {
 }
 
 export function getEmulatorAdminDb(projectId: string = ALLOWED_EMULATOR_PROJECT_ID): Firestore {
+  if (projectId !== ALLOWED_EMULATOR_PROJECT_ID) {
+    throw new EmulatorGuardError('UNAPPROVED_EMULATOR_PROJECT: Use only the isolated QHSE security-test project.');
+  }
   assertEmulatorOnly(projectId);
   const db = getFirestore(getOrCreateEmulatorAdminApp(projectId));
   authorizedEmulatorDbs.set(db as object, projectId);

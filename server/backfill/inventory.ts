@@ -80,7 +80,7 @@ function canonicalJson(value: unknown): string {
     const record = value as Record<string, unknown>;
     return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
   }
-  return JSON.stringify(value);
+  return JSON.stringify(value) ?? 'null';
 }
 
 export function computeFingerprint(preImage: OrgSubscriptionPreImage, docUpdateTimeMs: number | null): string {
