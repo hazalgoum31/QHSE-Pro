@@ -31,18 +31,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Recursively strips `undefined` keys from plain objects and `undefined` items
- * from arrays so Firestore Admin SDK never throws on optional/nested audit fields,
- * while preserving Firestore FieldValue/Timestamp/Date instances untouched.
+ * Recursively strips `undefined` properties from plain objects while preserving
+ * explicit nulls and Firestore FieldValue/Timestamp/Date instances. Undefined
+ * array elements are rejected because silently removing them changes array indexes.
  */
 export function sanitizeFirestoreValue<T>(value: T): T {
   if (value === undefined || value === null) {
     return value;
   }
   if (Array.isArray(value)) {
-    return value
-      .filter((item) => item !== undefined)
-      .map((item) => sanitizeFirestoreValue(item)) as unknown as T;
+    return value.map((item, index) => {
+      if (item === undefined) {
+        throw new TypeError(
+          `Undefined array item at index ${index} cannot be serialized to Firestore audit details.`
+        );
+      }
+      return sanitizeFirestoreValue(item);
+    }) as unknown as T;
   }
   if (isPlainObject(value)) {
     const cleaned: Record<string, unknown> = {};

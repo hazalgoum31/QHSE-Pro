@@ -363,12 +363,14 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
       outcome: 'CONSISTENT',
       details: {
         stopReason: undefined,
+        explicitNull: null,
         nested: {
           keep: 'value',
           drop: undefined,
+          explicitNull: null,
           deeper: { ok: 42, omitted: undefined },
         },
-        items: ['first', undefined, { label: 'second', missing: undefined }],
+        items: ['first', { label: 'second', missing: undefined }],
       },
     });
 
@@ -404,9 +406,30 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
     expect(sysEvt).toBeDefined();
     expect('orgId' in sysEvt!).toBe(false);
     expect(sysEvt?.details).toEqual({
-      nested: { keep: 'value', deeper: { ok: 42 } },
+      explicitNull: null,
+      nested: { keep: 'value', explicitNull: null, deeper: { ok: 42 } },
       items: ['first', { label: 'second' }],
     });
+
+    // Undefined array entries are rejected rather than silently shifting array indexes.
+    const invalidArrayRunId = 'run-aud-phase-b-invalid-array';
+    await expect(
+      appendSystemAuditEvent(adminDb, {
+        runId: invalidArrayRunId,
+        eventType: 'INVENTORY_PREVIEW_GENERATED',
+        actorId: PREVIEW_READER.actorId,
+        actorRole: PREVIEW_READER.role,
+        manifestHash: 'sha256-invalid-array',
+        outcome: 'REJECTED',
+        details: { items: ['first', undefined, 'third'] },
+      })
+    ).rejects.toThrow(/undefined array item/i);
+
+    const invalidArrayEvents = await adminDb
+      .collection(BACKFILL_AUDIT_COLLECTION)
+      .where('runId', '==', invalidArrayRunId)
+      .get();
+    expect(invalidArrayEvents.empty).toBe(true);
 
     expect(txEvt?.eventType).toBe('RUN_COMPLETED');
     expect(txEvt?.details).toEqual({ appliedCount: 3 });
