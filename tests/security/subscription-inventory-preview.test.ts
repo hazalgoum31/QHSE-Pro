@@ -59,7 +59,7 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
 
   it('does not mutate organization documents while reading inventory', async () => {
     await seedBaselineFixtures(testEnv);
-    const beforeSnapshot = await getDocs(collection(asFirestore(testEnv.unauthenticatedContext()), 'organizations'));
+    const beforeSnapshot = await adminDb.collection('organizations').get();
     const before = beforeSnapshot.docs.map((item) => ({
       id: item.id,
       data: item.data(),
@@ -67,7 +67,7 @@ describe('Read-only subscription inventory adapter — Emulator only', () => {
 
     await readOrganizationInventory(adminDb, { asOfDate: '2026-12-29', pageSize: 1 });
 
-    const afterSnapshot = await getDocs(collection(asFirestore(testEnv.unauthenticatedContext()), 'organizations'));
+    const afterSnapshot = await adminDb.collection('organizations').get();
     const after = afterSnapshot.docs.map((item) => ({
       id: item.id,
       data: item.data(),
