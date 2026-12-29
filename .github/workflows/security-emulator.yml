@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# Keep only the newest validation for a branch; intermediate pushes are superseded.
+concurrency:
+  group: security-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   emulator-security-tests:
     runs-on: ubuntu-latest
