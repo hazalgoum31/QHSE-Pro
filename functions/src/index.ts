@@ -6,7 +6,8 @@ import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/v2/
 const app = initializeApp();
 const DATABASE_ID = process.env.FIRESTORE_DATABASE_ID;
 if (!DATABASE_ID) throw new Error('FIRESTORE_DATABASE_ID must be configured.');
-const REGION = process.env.FUNCTIONS_REGION || 'us-central1';
+const REGION = process.env.FUNCTIONS_REGION;
+if (!REGION) throw new Error('FUNCTIONS_REGION must be explicitly configured; production region must be verified before deployment.');
 const db = getFirestore(app, DATABASE_ID);
 
 type Plan = 'trial' | 'annual' | 'enterprise';

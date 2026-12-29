@@ -11,6 +11,7 @@ import {
 } from 'firebase/firestore';
 import {
   asFirestore,
+  assertFails,
   assertSucceeds,
   authedDb,
   createEmulatorEnv,
