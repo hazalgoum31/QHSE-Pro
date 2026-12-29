@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
-import { collection, doc, getDocs, setDoc } from 'firebase/firestore';
+import { doc, setDoc } from 'firebase/firestore';
 import { asFirestore, createEmulatorEnv, seedBaselineFixtures } from './emulatorHelpers';
 import { readOrganizationInventory } from '../../functions/scripts/subscription-inventory-preview';
 
