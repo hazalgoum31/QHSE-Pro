@@ -86,6 +86,48 @@ service cloud.firestore {
       );
     }
 
+    // Risk-update authorization uses one profile/org snapshot instead of
+    // recursively evaluating isOrgAdmin() and hasOrgSiteAccess() branches.
+    // Keep the role, active-subscription, site-scope, and field allowlist
+    // checks in one bounded expression path.
+    function canUpdateRisk(existingRisk, incomingRisk) {
+      let orgId = existingRisk.orgId;
+      let siteId = existingRisk.siteId;
+      let profilePath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let organizationPath = /databases/$(database)/documents/organizations/$(orgId);
+      let hasProfile = exists(profilePath);
+      let hasOrganization = exists(organizationPath);
+      let profileData = hasProfile ? get(profilePath).data : {};
+      let organizationData = hasOrganization ? get(organizationPath).data : {};
+      let activeTenantProfile = isVerified()
+        && orgId is string
+        && hasProfile
+        && hasOrganization
+        && profileData.status == 'active'
+        && profileData.orgId == orgId
+        && organizationData.subscriptionStatus in ['active', 'trial']
+        && organizationData.subscriptionAccessUntil is timestamp
+        && request.time < organizationData.subscriptionAccessUntil;
+      let isAdmin = activeTenantProfile && profileData.role == 'admin';
+      let isAssignedSiteManager = activeTenantProfile
+        && profileData.role == 'site_manager'
+        && siteId is string
+        && siteId in profileData.siteIds;
+      return isAdmin || (
+        isAssignedSiteManager
+        && existingRisk.status == 'active'
+        && incomingRisk.status == 'active'
+        && incomingRisk.diff(existingRisk).affectedKeys().hasOnly([
+          'process', 'activity', 'hazardSource', 'potentialHazard', 'consequences',
+          'category', 'referenceType', 'referenceSource', 'ownerName',
+          'initialSeverity', 'initialProbability', 'initialScore',
+          'controlElimination', 'controlSubstitution', 'controlEngineering', 'controlAdministrative', 'controlPpe',
+          'residualSeverity', 'residualProbability', 'residualScore', 'reductionPct',
+          'reviewDate', 'reviewNote', 'updatedAt'
+        ])
+      );
+    }
+
     function isStr(v, minLen, maxLen) {
       return v is string && v.size() >= minLen && v.size() <= maxLen;
     }
@@ -818,21 +860,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().siteId == existing().siteId
         && incoming().updatedAt == request.time
-        && (
-          isOrgAdmin(existing().orgId) || (
-            hasOrgSiteAccess(existing().orgId, existing().siteId)
-            && existing().status == 'active'
-            && incoming().status == 'active'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'process', 'activity', 'hazardSource', 'potentialHazard', 'consequences',
-              'category', 'referenceType', 'referenceSource', 'ownerName',
-              'initialSeverity', 'initialProbability', 'initialScore',
-              'controlElimination', 'controlSubstitution', 'controlEngineering', 'controlAdministrative', 'controlPpe',
-              'residualSeverity', 'residualProbability', 'residualScore', 'reductionPct',
-              'reviewDate', 'reviewNote', 'updatedAt'
-            ])
-          )
-        );
+        && canUpdateRisk(existing(), incoming());
       allow delete: if false;
     }
 
