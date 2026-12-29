@@ -105,6 +105,7 @@ service cloud.firestore {
           'name', 'slug', 'accessCode', 'metricId', 'adminEmail', 'country', 'phone',
           'plan', 'subscriptionStatus', 'subscriptionStartsAt', 'subscriptionExpiresAt',
           'maxSites', 'annualPriceUsd', 'termsAcceptedAt', 'termsVersion', 'lastVoucherCode',
+          'subscriptionStartsAtTs', 'subscriptionExpiresAtTs', 'subscriptionBackfillVersion',
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && isStr(data.name, 2, 140)
@@ -123,6 +124,9 @@ service cloud.firestore {
         && (!('termsAcceptedAt' in data) || data.termsAcceptedAt is timestamp)
         && isOptStr(data, 'termsVersion', 30)
         && isOptStr(data, 'lastVoucherCode', 64)
+        && (!('subscriptionStartsAtTs' in data) || data.subscriptionStartsAtTs is timestamp)
+        && (!('subscriptionExpiresAtTs' in data) || data.subscriptionExpiresAtTs is timestamp)
+        && (!('subscriptionBackfillVersion' in data) || (data.subscriptionBackfillVersion is int && data.subscriptionBackfillVersion >= 1 && data.subscriptionBackfillVersion <= 100))
         && isValidId(data.ownerId)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -612,6 +616,9 @@ service cloud.firestore {
         && incoming().plan == 'trial'
         && incoming().subscriptionStatus == 'trial'
         && incoming().maxSites <= 10
+        && !('subscriptionStartsAtTs' in incoming())
+        && !('subscriptionExpiresAtTs' in incoming())
+        && !('subscriptionBackfillVersion' in incoming())
         && ('termsAcceptedAt' in incoming())
         && incoming().termsAcceptedAt == request.time
         && incoming().createdAt == request.time
@@ -630,6 +637,9 @@ service cloud.firestore {
           // Atomic voucher redemption to activate/renew annual subscription
           (
             'lastVoucherCode' in incoming()
+            && !incoming().diff(existing()).affectedKeys().hasAny([
+              'subscriptionStartsAtTs', 'subscriptionExpiresAtTs', 'subscriptionBackfillVersion'
+            ])
             && isValidId(incoming().lastVoucherCode)
             && incoming().lastVoucherCode != existing().get('lastVoucherCode', '')
             && exists(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode))
@@ -1125,6 +1135,31 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && (isOrgAdmin(incoming().orgId) || hasOrgSiteAccess(incoming().orgId, incoming().siteId));
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Admin-SDK-only Subscription Backfill execution state & immutable audit log (zero client access)
+    match /backfillRuns/{runId} {
+      allow get: if false;
+      allow list: if false;
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+
+      match /items/{orgId} {
+        allow get: if false;
+        allow list: if false;
+        allow create: if false;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    match /backfillAuditLogs/{eventId} {
+      allow get: if false;
+      allow list: if false;
+      allow create: if false;
       allow update: if false;
       allow delete: if false;
     }
