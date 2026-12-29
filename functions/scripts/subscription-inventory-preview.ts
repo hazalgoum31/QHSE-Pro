@@ -1,0 +1,126 @@
+import { writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import {
+  FieldPath,
+  getFirestore,
+  type Firestore,
+  type QueryDocumentSnapshot,
+} from 'firebase-admin/firestore';
+import {
+  buildSubscriptionBackfillPreview,
+  type SubscriptionBackfillInput,
+} from '../../src/lib/subscriptionBackfillPreview';
+
+const EMULATOR_PROJECT_ID = 'demo-qhse-pro-security-test';
+const DEFAULT_PAGE_SIZE = 200;
+
+export interface InventoryOptions {
+  asOfDate: string;
+  pageSize?: number;
+}
+
+function assertEmulatorOnly(): void {
+  const host = process.env.FIRESTORE_EMULATOR_HOST || '';
+  const projectId = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || '';
+  const hostIsLocal = /^(127\\.0\\.0\\.1|localhost):\\d+$/.test(host);
+
+  if (!hostIsLocal || projectId !== EMULATOR_PROJECT_ID) {
+    throw new Error(
+      'Safety stop: inventory is Emulator-only. Set FIRESTORE_EMULATOR_HOST to localhost and project ID to ' +
+      EMULATOR_PROJECT_ID + '. No live Firestore connection is permitted.'
+    );
+  }
+}
+
+function toInput(snapshot: QueryDocumentSnapshot): SubscriptionBackfillInput {
+  const data = snapshot.data();
+  return {
+    id: snapshot.id,
+    subscriptionStatus: data.subscriptionStatus,
+    subscriptionExpiresAt: data.subscriptionExpiresAt,
+    ...(Object.prototype.hasOwnProperty.call(data, 'subscriptionAccessUntil')
+      ? { subscriptionAccessUntil: data.subscriptionAccessUntil }
+      : {}),
+  };
+}
+
+/** Reads organizations in stable document-ID order. This function has no write API calls. */
+export async function readOrganizationInventory(
+  db: Firestore,
+  options: InventoryOptions
+): Promise<SubscriptionBackfillInput[]> {
+  const pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 500) {
+    throw new Error('pageSize must be an integer between 1 and 500.');
+  }
+
+  const organizations: SubscriptionBackfillInput[] = [];
+  let cursor: QueryDocumentSnapshot | undefined;
+
+  while (true) {
+    let pageQuery = db.collection('organizations')
+      .orderBy(FieldPath.documentId())
+      .limit(pageSize);
+    if (cursor) pageQuery = pageQuery.startAfter(cursor);
+
+    const page = await pageQuery.get();
+    if (page.empty) break;
+
+    organizations.push(...page.docs.map(toInput));
+    cursor = page.docs[page.docs.length - 1];
+    if (page.size < pageSize) break;
+  }
+
+  return organizations;
+}
+
+function parseArgs(argv: string[]): { asOfDate: string; pageSize: number; output?: string } {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i += 1) {
+    const key = argv[i];
+    if (!['--as-of-date', '--page-size', '--output'].includes(key)) {
+      throw new Error('Unsupported argument: ' + key);
+    }
+    const value = argv[i + 1];
+    if (!value || value.startsWith('--')) throw new Error('Missing value for ' + key);
+    values.set(key, value);
+    i += 1;
+  }
+
+  const asOfDate = values.get('--as-of-date');
+  if (!asOfDate) throw new Error('--as-of-date YYYY-MM-DD is required.');
+  const rawPageSize = values.get('--page-size') ?? String(DEFAULT_PAGE_SIZE);
+  const pageSize = Number(rawPageSize);
+  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 500) {
+    throw new Error('--page-size must be an integer between 1 and 500.');
+  }
+  return { asOfDate, pageSize, output: values.get('--output') };
+}
+
+async function main(): Promise<void> {
+  assertEmulatorOnly();
+  const args = parseArgs(process.argv.slice(2));
+  const app = getApps()[0] ?? initializeApp({ projectId: EMULATOR_PROJECT_ID });
+  const db = getFirestore(app);
+  const organizations = await readOrganizationInventory(db, {
+    asOfDate: args.asOfDate,
+    pageSize: args.pageSize,
+  });
+  const report = buildSubscriptionBackfillPreview(organizations, args.asOfDate);
+  const json = JSON.stringify(report, null, 2);
+
+  if (args.output) {
+    const outputPath = resolve(args.output);
+    writeFileSync(outputPath, json + '\\n', { encoding: 'utf8', flag: 'wx' });
+    process.stdout.write('Read-only inventory report written to ' + outputPath + '\\n');
+  } else {
+    process.stdout.write(json + '\\n');
+  }
+}
+
+main().catch((error: unknown) => {
+  const message = error instanceof Error ? error.message : 'Unknown inventory failure.';
+  process.stderr.write(message + '\\n');
+  process.exitCode = 1;
+});
