@@ -10,7 +10,7 @@
 
 Stage 7 reviews the final operating model for a future `subscriptionAccessUntil` backfill and addresses the Firestore Rules expression-exhaustion finding observed in CI 60.
 
-The intended outcome is a reviewed plan with tested safeguards, not a live migration. The only code change in scope is a narrowly targeted Firestore Rules refactor and Emulator regression coverage. No production executor, migration command, rollback writer, scheduled job, or deployed function is introduced.
+The intended outcome is a reviewed plan with tested safeguards, not a live migration. The changes in scope are a narrowly targeted Firestore Rules refactor, an Emulator-bound read-only inventory client, regression coverage, and a CI guard against expression exhaustion. No production executor, migration command, rollback writer, scheduled job, or deployed function is introduced.
 
 ## 2. CI 60 finding and root cause
 
@@ -194,6 +194,7 @@ Before Stage 7 can be marked validated:
 - Cross-site and cross-tenant reads/writes remain denied.
 - Expired/suspended organizations cannot use operational paths.
 - The workflow log contains no 1,000-expression exhaustion message.
+- The inventory reader rejects raw/unbranded Admin Firestore objects and revalidates the Emulator host/project before every read.
 - The transaction Stage 6 cases remain green.
 - No production Firebase project, credential, or endpoint is used.
 
