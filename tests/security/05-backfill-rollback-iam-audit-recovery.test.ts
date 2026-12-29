@@ -576,7 +576,7 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
 
     const rollbackWinsRef = adminDb.collection('backfillRuns').doc(rollbackWinsRunId);
     const remainingApplied = await rollbackItemsRef.where('status', '==', 'APPLIED').get();
-    expect(remainingApplied).toHaveLength(0);
+    expect(remainingApplied.size).toBe(0);
 
     const resumeWinsState = (await adminDb.collection('backfillRuns').doc(resumeWinsRunId).get()).data()!;
     const rollbackWinsState = (await rollbackWinsRef.get()).data()!;
