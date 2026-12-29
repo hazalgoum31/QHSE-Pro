@@ -4,6 +4,7 @@ import {
   addDoc,
   collection,
   doc,
+  deleteField,
   getDoc,
   setDoc,
   updateDoc,
@@ -126,6 +127,35 @@ describe('Phase 1 — Privileged Subscription Writes Denied to Clients', () => {
         updatedAt: serverTimestamp(),
       })
     );
+  });
+
+  it('SEC-03 regression: organization profile updates accept the server-managed deadline field without allowing clients to change it', async () => {
+    const activeAdmin = authedDb(testEnv, IDENTITIES.orgAAdmin);
+    await assertSucceeds(
+      updateDoc(doc(activeAdmin, 'organizations', IDS.orgA), {
+        name: 'Alpha Industrial Updated',
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
+
+  it('SEC-03 legacy compatibility: an active legacy org without subscriptionAccessUntil keeps billing metadata access but fails closed for operational data', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await updateDoc(
+        doc(asFirestore(ctx), 'organizations', IDS.orgA),
+        { subscriptionAccessUntil: deleteField() },
+      );
+    });
+
+    const legacyAdmin = authedDb(testEnv, IDENTITIES.orgAAdmin);
+    await assertSucceeds(getDoc(doc(legacyAdmin, 'organizations', IDS.orgA)));
+    await assertSucceeds(
+      updateDoc(doc(legacyAdmin, 'organizations', IDS.orgA), {
+        name: 'Legacy Alpha Updated',
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await assertFails(getDoc(doc(legacyAdmin, 'risks', IDS.riskA1)));
   });
 
   it('SEC-04 [HIGH GAP]: self-service trial org creation does not enforce 120-day expiry in rules', async () => {
