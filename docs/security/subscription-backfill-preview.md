@@ -254,3 +254,29 @@ The harness returns only `APPLIED`, `ALREADY_APPLIED`, or `CONFLICT`. It does no
 ### Stage 6 exit criteria
 
 Stage 6 is validated only when TypeScript checks, Firestore Rules lint, and the complete isolated Emulator CI suite pass, and the test report is reviewed. A successful CI run is evidence for this test model only; it does not authorize or perform any production backfill or deployment.
+
+
+## Stage 8.1 — Manifest source-of-truth validation (BF-01)
+
+**Scope:** strengthen the pure plan-only manifest builder and its unit tests. No inventory, Firebase I/O, migration executor, rollback writer, production access, or deployment is introduced.
+
+Before a Preview candidate is accepted into a manifest, the builder independently recomputes the exclusive deadline from the validated source expiry date:
+
+`subscriptionExpiresAt + 1 calendar day at 00:00:00.000Z`
+
+The builder rejects the candidate if `proposedAccessUntil` differs from this independently calculated value. It also derives the expected decision from `sourceExpiry` and the Preview's validated `asOfDate`:
+
+- Expiry before `asOfDate` must be `SET_HISTORICAL_DEADLINE`.
+- Expiry on or after `asOfDate` must be `SET_FUTURE_DEADLINE`.
+
+This prevents a forged or modified Preview row from injecting an arbitrary later deadline or relabeling a historical expiry as a future-access candidate. Existing-field and status checks remain unchanged.
+
+### Stage 8.1 test additions
+
+- Reject an arbitrary future proposed timestamp that does not equal the deadline derived from source expiry.
+- Reject a forged future/historical decision inconsistent with source expiry and `asOfDate`.
+- Retain positive coverage for active future expiry and trial historical expiry, including exact UTC deadline values.
+
+### Exit criteria
+
+Stage 8.1 is accepted only after reviewing the diff and a successful full development-branch Emulator CI run, including TypeScript checks and all security tests. This acceptance applies only to the validation logic and synthetic Emulator test scope; it does not authorize Stage 8.2, production access, backfill, rollback, or deployment.
