@@ -96,7 +96,7 @@ describe('Subscription Backfill Preview — Firestore Emulator fixtures', () => 
     mkdirSync(reportDirectory, { recursive: true });
     writeFileSync(
       resolve(reportDirectory, 'subscription-backfill-preview.json'),
-      JSON.stringify(preview, null, 2) + '\\n',
+      JSON.stringify(preview, null, 2) + '\n',
       { encoding: 'utf8' }
     );
 
