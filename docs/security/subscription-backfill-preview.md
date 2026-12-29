@@ -112,3 +112,38 @@ The output file is created exclusively (`wx`); an existing file is never overwri
 - The pure Preview calculation remains the only source of classification and deadline logic.
 
 This stage does not query a production database, create a production report, execute a backfill, or change Firestore data. Those activities remain prohibited until separately reviewed and explicitly authorized.
+
+
+## Stage 4 — Preview report and before/after review
+
+The Preview row now reports both the presence state and the normalized current value of `subscriptionAccessUntil`:
+
+- `currentAccessUntil`: `MISSING` or `PRESENT`.
+- `currentAccessUntilValue`: existing ISO timestamp when the stored value is a Firestore Timestamp, Date, or ISO string; otherwise `null` while the presence state remains `PRESENT`.
+- `proposedAccessUntil`: the calculated exclusive UTC deadline, or `null` when no change is proposed.
+
+The report is a planning comparison, not a mutation plan that has been applied. For example, the Emulator fixture with an active subscription expiring on `2027-03-31` and no current deadline is reported as:
+
+| Field | Before | Preview |
+|---|---|---|
+| Status | active | active (unchanged) |
+| Expiry date | 2027-03-31 | 2027-03-31 (unchanged) |
+| Current access deadline | Missing | Proposed: 2027-04-01T00:00:00.000Z |
+| Decision | — | SET_FUTURE_DEADLINE |
+
+The expired fixture is classified as `SKIP_NON_ACCESS_STATUS` with no proposed deadline, even when its expiry date is in the future. A trial fixture whose expiry is in the past receives a historical deadline only; the proposed timestamp is not moved forward to the as-of date.
+
+### Stage 4 acceptance checks
+
+The Emulator Preview test asserts:
+
+1. Exact proposed UTC deadline for a future active expiry.
+2. Historical deadline for a past trial expiry.
+3. No proposed deadline for expired or suspended status.
+4. Manual review for invalid status and invalid calendar expiry.
+5. Exact existing deadline value is reported for a record where the field is already present.
+6. Missing current deadline is distinguished from an existing deadline.
+7. Summary counts reconcile with the number of scanned organizations.
+8. A before/after snapshot comparison confirms that Preview does not mutate any organization document.
+
+The report remains synthetic Emulator evidence only. It is not a report of production organizations and must not be described as a real-tenant inventory.
