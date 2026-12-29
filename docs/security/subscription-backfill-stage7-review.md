@@ -66,12 +66,11 @@ The helper uses 9 `let` bindings, below the Rules language limit of 10. The exis
 
 ### Regression coverage
 
-The RBAC test now pairs:
-1. a positive control: an assigned site manager updates the allowed `reviewNote` field;
-2. a negative control: the same manager cannot archive the risk;
-3. the existing cross-site denial and other tenant-isolation checks.
+The RBAC suite now runs two separate test cases, each with a fresh Emulator fixture:
+1. `allows an assigned site manager to update an allowed risk review field` — asserts success, then reads the document back and verifies the new `reviewNote` value;
+2. `denies a site manager from archiving an active risk` — asserts denial, then reads the document back and verifies the risk remains `active`.
 
-The positive control matters: it proves that a valid request along this authorization path can succeed, rather than treating any generic `PERMISSION_DENIED` as proof of correct policy enforcement.
+These tests are independent: the denial case does not depend on a preceding successful mutation, and the allowed case proves that the same authorization path can succeed. Existing cross-site denial and tenant-isolation checks remain separate.
 
 ### CI guard
 
