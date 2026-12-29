@@ -1,27 +1,23 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getApps, initializeApp } from 'firebase-admin/app';
-import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { doc, setDoc } from 'firebase/firestore';
 import { asFirestore, createEmulatorEnv, seedBaselineFixtures } from './emulatorHelpers';
-import { assertEmulatorOnly, readOrganizationInventory } from '../../functions/scripts/subscription-inventory-preview';
+import { assertEmulatorOnly, initializeEmulatorInventoryDb, readOrganizationInventory } from '../../functions/scripts/subscription-inventory-preview';
 
 const PROJECT_ID = 'demo-qhse-pro-security-test';
 let testEnv: Awaited<ReturnType<typeof createEmulatorEnv>>;
-let adminDb: Firestore;
-let appName: string;
+let adminDb: Awaited<ReturnType<typeof initializeEmulatorInventoryDb>>['db'];
+let deleteAdminApp: (() => Promise<void>) | undefined;
 
 beforeAll(async () => {
   testEnv = await createEmulatorEnv();
-  appName = 'subscription-inventory-test';
-  const app = getApps().find((item) => item.name === appName)
-    ?? initializeApp({ projectId: PROJECT_ID }, appName);
-  adminDb = getFirestore(app);
+  const adminClient = initializeEmulatorInventoryDb(PROJECT_ID, 'subscription-inventory-test');
+  adminDb = adminClient.db;
+  deleteAdminApp = adminClient.deleteApp;
 });
 
 afterAll(async () => {
   await testEnv?.cleanup();
-  const app = getApps().find((item) => item.name === appName);
-  if (app) await app.delete();
+  await deleteAdminApp?.();
 });
 
 beforeEach(async () => {
