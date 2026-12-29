@@ -5,3 +5,4 @@ export * from './auditLog';
 export * from './inventory';
 export * from './executor';
 export * from './rollback';
+export * from './runLock';

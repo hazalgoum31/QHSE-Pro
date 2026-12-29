@@ -57,6 +57,9 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
+      - name: Run Central Run-Lock Service Tests (Dedicated Emulator Session)
+        run: npm run test:security:run-lock
+
       - name: Run Firestore Emulator Security Tests (Isolated)
         run: |
           mkdir -p reports

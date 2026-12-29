@@ -140,6 +140,21 @@ export interface RunStateTransition {
   timestampIso: string;
 }
 
+export type RunLockMode = 'BACKFILL' | 'ROLLBACK';
+export type RunLockStatus = 'ACTIVE' | 'EXPIRED' | 'RELEASED';
+
+export interface BackfillRunLock {
+  ownerId: string;
+  actorId: string;
+  mode: RunLockMode;
+  status: RunLockStatus;
+  fencingToken: number;
+  acquiredAt: Timestamp;
+  heartbeatAt: Timestamp;
+  leaseExpiresAt: Timestamp;
+  releasedAt?: Timestamp;
+}
+
 export interface BackfillRunRecord {
   runId: string;
   manifestHash: string;
@@ -158,6 +173,10 @@ export interface BackfillRunRecord {
   stateHistory: RunStateTransition[];
   createdAtIso: string;
   updatedAtIso: string;
+  /** Highest fencing token ever issued for this run; never decreases or resets. */
+  fencingToken?: number;
+  /** Current or most recently released execution lock. The record is retained for monotonic fencing. */
+  lock?: BackfillRunLock;
 }
 
 export interface ExecutionHooks {
@@ -214,6 +233,10 @@ export type AuditEventType =
   | 'RUN_STOPPED'
   | 'RUN_RESUMED'
   | 'RUN_COMPLETED'
+  | 'RUN_LOCK_ACQUIRED'
+  | 'RUN_LOCK_RENEWED'
+  | 'RUN_LOCK_RELEASED'
+  | 'RUN_LOCK_TAKEN_OVER'
   | 'ROLLBACK_STARTED'
   | 'ROLLBACK_RESUMED'
   | 'ROLLBACK_RESTORE_ORIGINAL'
