@@ -21,7 +21,17 @@ export interface InventoryOptions {
   pageSize?: number;
 }
 
-export function assertEmulatorOnly(): void {
+const EMULATOR_CLIENT_BRAND: unique symbol = Symbol('EmulatorInventoryClient');
+
+export interface EmulatorInventoryClient {
+  readonly db: Firestore;
+  readonly deleteApp: () => Promise<void>;
+  readonly projectId: string;
+  readonly emulatorHost: string;
+  readonly [EMULATOR_CLIENT_BRAND]: true;
+}
+
+function validatedEmulatorTarget(): { host: string; projectId: string } {
   const host = process.env.FIRESTORE_EMULATOR_HOST || '';
   const projectId = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || '';
   const hostIsLocal = /^(127\.0\.0\.1|localhost):\d+$/.test(host);
@@ -32,20 +42,31 @@ export function assertEmulatorOnly(): void {
       EMULATOR_PROJECT_ID + '. No live Firestore connection is permitted.'
     );
   }
+  return { host, projectId };
 }
 
-/** Creates an Admin SDK client only after proving the process targets the isolated local Emulator. */
+export function assertEmulatorOnly(): void {
+  validatedEmulatorTarget();
+}
+
+/** Creates a branded Admin SDK client only after validating the isolated local Emulator target. */
 export function initializeEmulatorInventoryDb(
   projectId = EMULATOR_PROJECT_ID,
   appName = 'subscription-inventory-preview'
-): { db: Firestore; deleteApp: () => Promise<void> } {
-  assertEmulatorOnly();
+): EmulatorInventoryClient {
+  const target = validatedEmulatorTarget();
   if (projectId !== EMULATOR_PROJECT_ID) {
     throw new Error('Safety stop: unexpected Emulator project ID.');
   }
   const app = getApps().find((item) => item.name === appName)
     ?? initializeApp({ projectId }, appName);
-  return { db: getFirestore(app), deleteApp: () => deleteApp(app) };
+  return Object.freeze({
+    db: getFirestore(app),
+    deleteApp: () => deleteApp(app),
+    projectId: target.projectId,
+    emulatorHost: target.host,
+    [EMULATOR_CLIENT_BRAND]: true as const,
+  });
 }
 
 function toInput(snapshot: QueryDocumentSnapshot): SubscriptionBackfillInput {
@@ -60,11 +81,17 @@ function toInput(snapshot: QueryDocumentSnapshot): SubscriptionBackfillInput {
   };
 }
 
-/** Reads organizations in stable document-ID order. This function has no write API calls. */
+/** Reads organizations in stable document-ID order through a factory-created Emulator client only. */
 export async function readOrganizationInventory(
-  db: Firestore,
+  client: EmulatorInventoryClient,
   options: InventoryOptions
 ): Promise<SubscriptionBackfillInput[]> {
+  const target = validatedEmulatorTarget();
+  if (!client || client[EMULATOR_CLIENT_BRAND] !== true ||
+      client.projectId !== target.projectId || client.emulatorHost !== target.host) {
+    throw new Error('Safety stop: inventory reader requires the active factory-created Emulator client.');
+  }
+  const db = client.db;
   const pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
   if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 500) {
     throw new Error('pageSize must be an integer between 1 and 500.');
