@@ -445,6 +445,58 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
     expect(firstItemAfter.rolledBackAtIso).toBe(firstItemBefore.rolledBackAtIso);
   });
 
+  it('RB-05 [CONCURRENT ROLLBACK FINALIZATION]: commits one terminal state and one terminal audit event', async () => {
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 20 });
+    const runId = 'run-rollback-concurrent-finalizers';
+    await executeBackfill(adminDb, MIGRATION_EXECUTOR, snapshot, { runId });
+
+    const runRef = adminDb.collection('backfillRuns').doc(runId);
+    const before = (await runRef.get()).data()!;
+    await runRef.update({
+      status: 'ROLLING_BACK',
+      stateHistory: [
+        ...before.stateHistory,
+        {
+          fromStatus: 'COMPLETED',
+          toStatus: 'ROLLING_BACK',
+          reason: 'SIMULATED_INTERRUPTION_BEFORE_RECOVERY',
+          actorId: ROLLBACK_EXECUTOR.actorId,
+          actorRole: ROLLBACK_EXECUTOR.role,
+          timestampIso: new Date().toISOString(),
+        },
+      ],
+    });
+
+    // Hold both recovery calls immediately before their final transactions so
+    // their finalizers contend deterministically on the same run and item set.
+    let arrived = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const beforeFinalize = async () => {
+      arrived += 1;
+      if (arrived === 2) release();
+      await barrier;
+    };
+
+    const [first, second] = await Promise.all([
+      resumeRollback(adminDb, ROLLBACK_EXECUTOR, runId, { hooks: { beforeFinalize } }),
+      resumeRollback(adminDb, ROLLBACK_EXECUTOR, runId, { hooks: { beforeFinalize } }),
+    ]);
+
+    expect(first.restoredCount + second.restoredCount).toBeGreaterThan(0);
+    const finalRun = (await runRef.get()).data()!;
+    expect(finalRun.status).toBe('ROLLBACK_COMPLETED');
+    expect(finalRun.stateHistory.filter(
+      (entry: { toStatus: string }) => entry.toStatus === 'ROLLBACK_COMPLETED'
+    )).toHaveLength(1);
+
+    const remaining = await runRef.collection('items').get();
+    expect(remaining.docs.filter((item) => item.data().status === 'APPLIED')).toHaveLength(0);
+
+    const auditEvents = await readAuditLogs(adminDb, AUDIT_READER, runId);
+    expect(auditEvents.filter((event) => event.eventType === 'ROLLBACK_COMPLETED')).toHaveLength(1);
+  });
+
   it('RB-03 [INTERRUPTED ROLLBACK]: resumes only through the explicit recovery operation', async () => {
     const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 10 });
     const runId = 'run-interrupted-rollback-recovery';

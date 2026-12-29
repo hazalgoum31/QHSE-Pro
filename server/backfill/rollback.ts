@@ -71,7 +71,12 @@ export async function executeRollback(
   db: Firestore,
   actor: BackfillActor,
   runId: string,
-  options?: { targetOrgIds?: string[]; projectId?: string; resumeExisting?: boolean }
+  options?: {
+    targetOrgIds?: string[];
+    projectId?: string;
+    resumeExisting?: boolean;
+    hooks?: { beforeFinalize?: () => Promise<void> | void };
+  }
 ): Promise<ExecuteRollbackResult> {
   assertEmulatorOnly(options?.projectId, db);
   assertAuthorized(actor, 'rollback:execute');
@@ -291,20 +296,28 @@ export async function executeRollback(
   const alreadyRestoredCount = results.filter((r) => r.outcome === 'ALREADY_RESTORED').length;
   const conflictCount = results.filter((r) => r.outcome === 'CONFLICT').length;
 
-  // The run-level state is derived from every persisted execution item, not only
-  // the requested target subset. An APPLIED item means rollback is still pending
-  // (including a protected conflict) and must never be reported as complete.
-  const allItemsAfterRollback = await runRef.collection('items').get();
-  const remainingAppliedCount = allItemsAfterRollback.docs.filter(
-    (doc) => (doc.data() as BackfillExecutionItem).status === 'APPLIED'
-  ).length;
-  const finalStatus = remainingAppliedCount > 0 ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED';
+  // Test-only synchronization point used to deterministically exercise concurrent
+  // rollback finalizers. Production callers do not supply this hook.
+  await options?.hooks?.beforeFinalize?.();
 
+  // Read the run and every execution item in the SAME transaction that commits
+  // the terminal status and its audit event. Item updates racing this query cause
+  // Firestore to retry the transaction, so the terminal state cannot be based on
+  // a stale pre-transaction collection snapshot.
   await db.runTransaction(async (tx) => {
-    const snap = await tx.get(runRef);
+    const itemsRef = runRef.collection('items');
+    const [snap, allItemsAfterRollback] = await Promise.all([
+      tx.get(runRef),
+      tx.get(itemsRef),
+    ]);
     if (!snap.exists) throw new BackfillRollbackError('RUN_NOT_FOUND: Run disappeared during rollback.');
     const current = snap.data() as BackfillRunRecord;
+    const remainingAppliedCount = allItemsAfterRollback.docs.filter(
+      (itemDoc) => (itemDoc.data() as BackfillExecutionItem).status === 'APPLIED'
+    ).length;
+    const finalStatus = remainingAppliedCount > 0 ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED';
     const nowIso = new Date().toISOString();
+
     if (current.status === 'ROLLING_BACK') {
       tx.update(runRef, {
         status: finalStatus,
@@ -323,21 +336,27 @@ export async function executeRollback(
         ],
         updatedAtIso: nowIso,
       });
-    } else if (current.status !== finalStatus && current.status !== 'ROLLBACK_COMPLETED') {
-      throw new BackfillRollbackError('ROLLBACK_STATE_CONFLICT: Run became "' + current.status + '" before rollback completion.');
+      appendAuditEventInTx(db, tx, {
+        runId,
+        eventType: finalStatus === 'ROLLBACK_PARTIAL' ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED',
+        actorId: actor.actorId,
+        actorRole: actor.role,
+        manifestHash: runData.manifestHash,
+        targetOrgIds,
+        outcome: finalStatus === 'ROLLBACK_PARTIAL'
+          ? 'PARTIAL_REMAINS'
+          : conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'COMPLETED',
+        details: { rollbackRunId, restoredCount, notAppliedCount, alreadyRestoredCount, conflictCount, remainingAppliedCount },
+      });
+      return;
     }
-    appendAuditEventInTx(db, tx, {
-      runId,
-      eventType: finalStatus === 'ROLLBACK_PARTIAL' ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED',
-      actorId: actor.actorId,
-      actorRole: actor.role,
-      manifestHash: runData.manifestHash,
-      targetOrgIds,
-      outcome: finalStatus === 'ROLLBACK_PARTIAL'
-        ? 'PARTIAL_REMAINS'
-        : conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'COMPLETED',
-      details: { rollbackRunId, restoredCount, notAppliedCount, alreadyRestoredCount, conflictCount, remainingAppliedCount },
-    });
+
+    // A competing finalizer may already have committed the same terminal state.
+    // Do not append a second terminal audit event or duplicate state transition.
+    if (current.status === finalStatus) return;
+    throw new BackfillRollbackError(
+      'ROLLBACK_STATE_CONFLICT: Run became "' + current.status + '" while finalizing "' + finalStatus + '".'
+    );
   });
 
   return { runId, rollbackRunId, results, restoredCount, notAppliedCount, alreadyRestoredCount, conflictCount };
@@ -353,7 +372,11 @@ export async function resumeRollback(
   db: Firestore,
   actor: BackfillActor,
   runId: string,
-  options?: { targetOrgIds?: string[]; projectId?: string }
+  options?: {
+    targetOrgIds?: string[];
+    projectId?: string;
+    hooks?: { beforeFinalize?: () => Promise<void> | void };
+  }
 ): Promise<ExecuteRollbackResult> {
   return executeRollback(db, actor, runId, { ...options, resumeExisting: true });
 }
