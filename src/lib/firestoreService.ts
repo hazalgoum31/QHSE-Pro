@@ -52,7 +52,7 @@ import {
   type UserRole,
   type UserStatus,
 } from '../types/qhse';
-import { auth, db, functions, generateDocId, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, getFunctionsClient, generateDocId, handleFirestoreError, OperationType } from './firebase';
 import { isPlatformOwnerEmail } from './rbac';
 import { computeReductionPct, computeRiskScore, todayIso } from './riskUtils';
 
@@ -223,13 +223,13 @@ export async function createSubscriptionVouchers(input: {
   annualPriceUsd: number;
   count: number;
 }): Promise<string[]> {
-  const call = httpsCallable<typeof input, { codes: string[] }>(functions, 'createSubscriptionVouchers');
+  const call = httpsCallable<typeof input, { codes: string[] }>(getFunctionsClient(), 'createSubscriptionVouchers');
   const result = await call(input);
   return result.data.codes;
 }
 
 export async function deleteVoucher(code: string): Promise<void> {
-  const call = httpsCallable<{ code: string }, { deleted: boolean }>(functions, 'deleteSubscriptionVoucher');
+  const call = httpsCallable<{ code: string }, { deleted: boolean }>(getFunctionsClient(), 'deleteSubscriptionVoucher');
   await call({ code });
 }
 
@@ -452,7 +452,7 @@ export async function redeemSubscriptionVoucher(
       annualPriceUsd: number;
       metricId: string;
     }
-  >(functions, 'redeemSubscriptionVoucher');
+  >(getFunctionsClient(), 'redeemSubscriptionVoucher');
   const result = await call({ orgId: org.id, code: rawCode });
   return result.data;
 }

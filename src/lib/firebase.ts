@@ -6,7 +6,11 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const functions = getFunctions(app, import.meta.env.VITE_FUNCTIONS_REGION || 'us-central1');
+export function getFunctionsClient() {
+  const region = import.meta.env.VITE_FUNCTIONS_REGION || (import.meta.env.DEV ? 'us-central1' : '');
+  if (!region) throw new Error('Set VITE_FUNCTIONS_REGION after verifying the deployed Cloud Functions region.');
+  return getFunctions(app, region);
+}
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
