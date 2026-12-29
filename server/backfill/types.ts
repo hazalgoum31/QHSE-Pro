@@ -30,6 +30,7 @@ export interface OrgSubscriptionPreImage {
   lastVoucherCode: string | null;
   subscriptionStartsAtTsMillis: number | null;
   subscriptionExpiresAtTsMillis: number | null;
+  subscriptionAccessUntilMillis: number | null;
   subscriptionBackfillVersion: number | null;
   hadSubscriptionStartsAtTs: boolean;
   hadSubscriptionExpiresAtTs: boolean;
@@ -86,7 +87,9 @@ export type BackfillRunStatus =
   | 'STOPPED'
   | 'FAILED'
   | 'COMPLETED'
-  | 'ROLLED_BACK';
+  | 'ROLLED_BACK'
+  | 'ROLLING_BACK'
+  | 'ROLLBACK_COMPLETED';
 
 export type BackfillStopReason =
   | 'CONFLICT_DETECTED'

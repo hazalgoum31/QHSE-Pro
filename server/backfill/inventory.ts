@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { FieldPath, Timestamp, type DocumentData, type Firestore } from 'firebase-admin/firestore';
 import { appendSystemAuditEvent } from './auditLog';
+import { assertEmulatorOnly, ALLOWED_EMULATOR_PROJECT_ID } from './emulatorGuard';
 import { assertAuthorized } from './iam';
 import type {
   BackfillActor,
@@ -10,6 +11,8 @@ import type {
   OrgSubscriptionPostImage,
   OrgSubscriptionPreImage,
 } from './types';
+
+export const BACKFILL_PREVIEWS_COLLECTION = 'backfillPreviews';
 
 export class BackfillConsistencyError extends Error {
   public readonly driftDetails: string[];
@@ -27,9 +30,11 @@ export function parseIsoDateToMillis(raw: unknown, endOfDayUtc: boolean): number
   if (!trimmed) return null;
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [year, month, day] = trimmed.split('-').map(Number);
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) return null;
     const suffix = endOfDayUtc ? 'T23:59:59.999Z' : 'T00:00:00.000Z';
-    const ms = Date.parse(`${trimmed}${suffix}`);
-    return Number.isNaN(ms) ? null : ms;
+    return Date.parse(`${trimmed}${suffix}`);
   }
 
   const ms = Date.parse(trimmed);
@@ -61,6 +66,7 @@ export function buildPreImage(data: DocumentData): OrgSubscriptionPreImage {
     lastVoucherCode: typeof data.lastVoucherCode === 'string' ? data.lastVoucherCode : null,
     subscriptionStartsAtTsMillis: startsTsMillis,
     subscriptionExpiresAtTsMillis: expiresTsMillis,
+    subscriptionAccessUntilMillis: extractTimestampMillis(data.subscriptionAccessUntil),
     subscriptionBackfillVersion: version,
     hadSubscriptionStartsAtTs: 'subscriptionStartsAtTs' in data,
     hadSubscriptionExpiresAtTs: 'subscriptionExpiresAtTs' in data,
@@ -68,9 +74,18 @@ export function buildPreImage(data: DocumentData): OrgSubscriptionPreImage {
   };
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 export function computeFingerprint(preImage: OrgSubscriptionPreImage, docUpdateTimeMs: number | null): string {
   return createHash('sha256')
-    .update(JSON.stringify({ preImage, docUpdateTimeMs }))
+    .update(canonicalJson({ preImage, docUpdateTimeMs }))
     .digest('hex');
 }
 
@@ -149,7 +164,7 @@ export function computeManifestHash(
 ): string {
   const sorted = [...entries].sort((a, b) => a.orgId.localeCompare(b.orgId));
   return createHash('sha256')
-    .update(JSON.stringify({ snapshotId, consistent, entries: sorted }))
+    .update(canonicalJson({ snapshotId, consistent, entries: sorted }))
     .digest('hex');
 }
 
@@ -208,9 +223,11 @@ export async function createInventoryPreview(
   options?: {
     pageSize?: number;
     auditRunId?: string;
+    projectId?: string;
     hooks?: InventoryPreviewHooks;
   }
 ): Promise<InventorySnapshot> {
+  assertEmulatorOnly(options?.projectId, db);
   assertAuthorized(actor, 'inventory:preview');
 
   const pageSize = Math.max(1, Math.min(500, options?.pageSize ?? 25));
@@ -268,6 +285,8 @@ export async function createInventoryPreview(
     createdBy: actor.actorId,
   };
 
+  await db.collection(BACKFILL_PREVIEWS_COLLECTION).doc(snapshotId).create(snapshot);
+
   if (options?.auditRunId) {
     await appendSystemAuditEvent(db, {
       runId: options.auditRunId,
@@ -294,46 +313,82 @@ export async function createInventoryPreview(
  * BF-02 + IAM-01: Only MIGRATION_EXECUTOR can lock a verified consistent manifest.
  * Any inconsistent snapshot or tampered manifestHash is strictly rejected.
  */
+export async function getStoredInventorySnapshot(
+  db: Firestore,
+  snapshotId: string
+): Promise<InventorySnapshot> {
+  assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID, db);
+  const snap = await db.collection(BACKFILL_PREVIEWS_COLLECTION).doc(snapshotId).get();
+  if (!snap.exists) {
+    throw new BackfillConsistencyError(
+      'MANIFEST_NOT_REGISTERED: Preview "' + snapshotId + '" was not created by the trusted inventory engine.',
+      ['MANIFEST_NOT_REGISTERED']
+    );
+  }
+  const stored = snap.data() as InventorySnapshot;
+  if (!verifyManifestHash(stored)) {
+    throw new BackfillConsistencyError(
+      'STORED_MANIFEST_TAMPERED: Stored preview "' + snapshotId + '" failed its manifest hash check.',
+      ['STORED_MANIFEST_TAMPERED']
+    );
+  }
+  return stored;
+}
+
+/**
+ * Only a preview persisted by the trusted inventory engine may be locked.
+ * Caller-supplied entries are never used as the execution source.
+ */
 export async function assertAndLockConsistentManifest(
   db: Firestore,
   actor: BackfillActor,
   snapshot: InventorySnapshot,
   runId: string
 ): Promise<InventorySnapshot> {
+  assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID, db);
   assertAuthorized(actor, 'manifest:lock');
 
-  if (!verifyManifestHash(snapshot)) {
+  let stored: InventorySnapshot | null = null;
+  try {
+    stored = await getStoredInventorySnapshot(db, snapshot.snapshotId);
+  } catch {
+    // Rejected below; caller-supplied manifest data is never trusted.
+  }
+
+  if (
+    !stored ||
+    !verifyManifestHash(snapshot) ||
+    snapshot.manifestHash !== stored.manifestHash
+  ) {
     await appendSystemAuditEvent(db, {
       runId,
       eventType: 'INVENTORY_INCONSISTENT',
       actorId: actor.actorId,
       actorRole: actor.role,
       manifestHash: snapshot.manifestHash,
-      outcome: 'REJECTED_HASH_MISMATCH',
+      outcome: 'REJECTED_UNTRUSTED_OR_TAMPERED_MANIFEST',
       details: { snapshotId: snapshot.snapshotId },
     });
     throw new BackfillConsistencyError(
-      'MANIFEST_HASH_MISMATCH: Snapshot entries do not match manifestHash.',
-      ['MANIFEST_HASH_MISMATCH']
+      'MANIFEST_NOT_TRUSTED: Caller payload does not match a valid server-persisted preview.',
+      ['MANIFEST_NOT_TRUSTED']
     );
   }
 
-  if (!snapshot.consistent || snapshot.driftDetected || snapshot.driftDetails.length > 0) {
+  if (!stored.consistent || stored.driftDetected || stored.driftDetails.length > 0) {
     await appendSystemAuditEvent(db, {
       runId,
       eventType: 'INVENTORY_INCONSISTENT',
       actorId: actor.actorId,
       actorRole: actor.role,
-      manifestHash: snapshot.manifestHash,
+      manifestHash: stored.manifestHash,
       outcome: 'REJECTED_INCONSISTENT_INVENTORY',
-      details: {
-        snapshotId: snapshot.snapshotId,
-        driftDetails: snapshot.driftDetails,
-      },
+      details: { snapshotId: stored.snapshotId, driftDetails: stored.driftDetails },
     });
     throw new BackfillConsistencyError(
-      `INVENTORY_INCONSISTENT: Snapshot "${snapshot.snapshotId}" detected drift (${snapshot.driftDetails.join(', ')}) and cannot be approved or executed.`,
-      snapshot.driftDetails
+      'INVENTORY_INCONSISTENT: Snapshot "' + stored.snapshotId + '" detected drift (' +
+        stored.driftDetails.join(', ') + ') and cannot be approved or executed.',
+      stored.driftDetails
     );
   }
 
@@ -342,15 +397,15 @@ export async function assertAndLockConsistentManifest(
     eventType: 'MANIFEST_LOCKED',
     actorId: actor.actorId,
     actorRole: actor.role,
-    manifestHash: snapshot.manifestHash,
-    targetOrgIds: snapshot.entries.filter((e) => e.eligible).map((e) => e.orgId),
+    manifestHash: stored.manifestHash,
+    targetOrgIds: stored.entries.filter((e) => e.eligible).map((e) => e.orgId),
     outcome: 'LOCKED',
     details: {
-      snapshotId: snapshot.snapshotId,
-      eligibleCount: snapshot.eligibleCount,
-      skippedCount: snapshot.skippedCount,
+      snapshotId: stored.snapshotId,
+      eligibleCount: stored.eligibleCount,
+      skippedCount: stored.skippedCount,
     },
   });
 
-  return snapshot;
+  return stored;
 }
