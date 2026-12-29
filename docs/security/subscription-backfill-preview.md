@@ -1,0 +1,73 @@
+# Subscription Backfill Preview — Specification
+
+**Status:** design and Emulator validation only  
+**Branch:** `qhse-pro-development`  
+**Production writes:** prohibited  
+**Firebase deployment:** prohibited
+
+## Purpose
+
+Produce a deterministic, read-only preview for organizations missing `subscriptionAccessUntil`. The preview does not connect to Firestore, write documents, update subscription state, or perform a backfill. It receives already-read organization snapshots and returns proposed actions.
+
+## Canonical date semantics
+
+The current Cloud Functions implementation stores `subscriptionExpiresAt` as a `YYYY-MM-DD` date and computes the exclusive access deadline as midnight UTC on the following calendar day:
+
+`subscriptionAccessUntil = (subscriptionExpiresAt + 1 calendar day) at 00:00:00.000Z`
+
+This mirrors the existing `subscriptionAccessUntil()` helper. It does not add days to the expiry date based on the current date and does not move a past expiry forward.
+
+## Preview decisions
+
+| Decision | Condition | Proposed timestamp |
+|---|---|---|
+| `SET_FUTURE_DEADLINE` | Missing field; active/trial; valid expiry on or after as-of date | Following UTC midnight |
+| `SET_HISTORICAL_DEADLINE` | Missing field; active/trial; valid expiry before as-of date | Following UTC midnight, still historical |
+| `SKIP_ALREADY_PRESENT` | Field exists, including null or malformed values | None; never overwrite |
+| `SKIP_NON_ACCESS_STATUS` | Status expired or suspended | None |
+| `MANUAL_REVIEW_INVALID_STATUS` | Missing or unsupported status | None |
+| `MANUAL_REVIEW_INVALID_EXPIRY` | Invalid/missing/non-calendar expiry | None |
+
+The Preview never changes `subscriptionStatus`. Expired and suspended organizations are excluded even when their expiry date is in the future. Active/trial records with past expiry receive only a historical proposed deadline, which cannot extend access.
+
+## Output
+
+Each row includes organization ID, status, original expiry date, whether the access deadline exists, proposed UTC timestamp, decision, and reason. Summary counts are provided per decision. No email, phone, organization name, or other unnecessary tenant information is included.
+
+## Safety invariants
+
+1. Pure function only; no Firebase imports or I/O.
+2. No write operation exists in the Preview module.
+3. Existing values are never overwritten.
+4. No invalid dates are normalized or guessed.
+5. No status is promoted or changed.
+6. Past expiry dates remain historical.
+7. The as-of date is explicit and validated to make runs reproducible.
+8. Emulator tests compare organization snapshots before and after Preview to prove no mutation.
+
+## Emulator test matrix
+
+- Active + future expiry.
+- Trial + past expiry.
+- Expired + future expiry.
+- Suspended + future expiry.
+- Invalid calendar date.
+- Unsupported status.
+- Existing access deadline.
+- Invalid as-of date.
+- Before/after document equality to prove read-only behavior.
+
+## Rollback and audit design for a later, separately authorized migration
+
+Preview itself needs no rollback because it performs no writes. A future migration must first persist an immutable run manifest with the original field state (including field absence), proposed value, source expiry date, status, calculation version, timestamp, and run ID. A rollback must compare the current value with the exact value written by that run and refuse to revert if any later subscription renewal or organization change has occurred.
+
+## Known write paths from source review
+
+- `functions/src/index.ts:createSelfServiceOrganization`: trusted transaction creates an organization with both expiry fields.
+- `functions/src/index.ts:redeemSubscriptionVoucher`: trusted transaction updates status, expiry and access deadline together.
+- `src/lib/firestoreService.ts:createSelfServiceOrganization`: callable wrapper only; no direct organization write.
+- `src/lib/firestoreService.ts:redeemSubscriptionVoucher`: callable wrapper; inspect its full implementation as part of release review.
+- `src/lib/firestoreService.ts:rotateOrgSecretLink`: client batch updates organization slug/access metadata only; it does not write subscription fields.
+- `firestore.rules`: organization validation accepts the server-managed field but client updates must not mutate subscription fields.
+
+Any additional writer discovered by repository-wide search must be classified before a future migration. No production inventory is possible from source code alone.
