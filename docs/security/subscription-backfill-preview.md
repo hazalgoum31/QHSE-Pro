@@ -147,3 +147,58 @@ The Emulator Preview test asserts:
 8. A before/after snapshot comparison confirms that Preview does not mutate any organization document.
 
 The report remains synthetic Emulator evidence only. It is not a report of production organizations and must not be described as a real-tenant inventory.
+
+
+## Stage 5 — Manifest and rollback safety validation
+
+**Status:** implementation and automated validation in progress  
+**Scope:** plan-only model and rollback assessment; no migration executor  
+**Allowed environment:** isolated Firebase Emulator test workflow only  
+**Production Firestore writes / deployment:** prohibited
+
+### Stage 5 implementation
+
+The repository adds `src/lib/subscriptionBackfillManifest.ts` with pure functions:
+
+- `buildSubscriptionBackfillManifest()` converts only `SET_FUTURE_DEADLINE` and `SET_HISTORICAL_DEADLINE` Preview rows into a plan-only manifest.
+- Manifest metadata includes schema version, run ID, creation timestamp, as-of date, calculation version, and entries.
+- Each entry explicitly records `beforeExists: false` and `beforeValue: null`. This represents a missing field and is not equivalent to an existing field whose value is `null`; such existing fields are excluded by Preview.
+- Each entry records the organization ID, source status, source expiry, decision, and proposed value.
+- The returned manifest, entries array, and entries are frozen in memory. This is an immutable in-process planning object, **not** a persisted or tamper-proof audit record.
+
+### Rollback assessment contract
+
+`assessSubscriptionBackfillRollback()` is a pure compare-before-restore assessment. It does not perform a Firestore write or delete.
+
+| Result | Meaning | Required behavior for any future executor |
+|---|---|---|
+| `NOT_APPLIED` | No successful write by this run is recorded | Do not change the document |
+| `RESTORE_ORIGINAL` | Current deadline exactly matches this run's recorded applied value | A separately authorized executor may restore the recorded original state |
+| `ALREADY_RESTORED` | The original field-absent state is already present | Treat as idempotent; do not write |
+| `CONFLICT` | Current value differs, or applied value does not match the manifest | Preserve current data; do not overwrite |
+
+The comparison accepts a Firestore Timestamp, Date, or ISO timestamp representation. A later renewal or other value change produces `CONFLICT`. A future executor must perform the comparison and conditional restoration atomically in a Firestore transaction; this stage does not implement that executor.
+
+### Stage 5 test coverage
+
+`tests/security/subscription-backfill-manifest.test.ts` covers:
+
+1. Plan-only manifest generation for eligible records only.
+2. Explicit distinction between an absent field and an existing `null` field.
+3. Frozen manifest and entries.
+4. Invalid run metadata and duplicate candidate rejection.
+5. Rollback eligibility only when the current value equals the run's applied value.
+6. Conflict on a changed/renewed value, with no restore instruction.
+7. Idempotent handling when the original absent state is already restored.
+8. No rollback when the write was never applied.
+9. Fail-closed behavior when the recorded applied value differs from the manifest.
+
+These tests are executed by the existing `Security & Rules Emulator Gate` workflow on `qhse-pro-development`. The Stage 5 module itself performs no Firebase I/O; its tests do not write to the `organizations` collection.
+
+### Explicit exclusions and exit criteria
+
+- No production or live Firebase inventory.
+- No manifest persistence, migration runner, backfill, rollback writer, or Firestore schema/rules change.
+- No writes to production or deployment.
+- Stage 5 can be considered validated only after TypeScript checks and the full Emulator CI suite pass, and the resulting test report is reviewed.
+- Any future persistence or migration executor requires a separate design review, Emulator transaction/concurrency tests, and explicit authorization before production access.
