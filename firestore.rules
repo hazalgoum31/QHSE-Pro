@@ -116,7 +116,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'name', 'slug', 'accessCode', 'metricId', 'adminEmail', 'country', 'phone',
           'plan', 'subscriptionStatus', 'subscriptionStartsAt', 'subscriptionExpiresAt',
-          'maxSites', 'annualPriceUsd', 'termsAcceptedAt', 'termsVersion', 'lastVoucherCode',
+          'maxSites', 'annualPriceUsd', 'subscriptionAccessUntil', 'termsAcceptedAt', 'termsVersion', 'lastVoucherCode',
           'ownerId', 'createdAt', 'updatedAt'
         ])
         && isStr(data.name, 2, 140)
@@ -132,6 +132,7 @@ service cloud.firestore {
         && isStr(data.subscriptionExpiresAt, 8, 30)
         && data.maxSites is int && data.maxSites >= 1 && data.maxSites <= 500
         && isOptNum(data, 'annualPriceUsd')
+        && (!('subscriptionAccessUntil' in data) || data.subscriptionAccessUntil is timestamp)
         && (!('termsAcceptedAt' in data) || data.termsAcceptedAt is timestamp)
         && isOptStr(data, 'termsVersion', 30)
         && isOptStr(data, 'lastVoucherCode', 64)
