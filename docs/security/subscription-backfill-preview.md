@@ -202,3 +202,55 @@ These tests are executed by the existing `Security & Rules Emulator Gate` workfl
 - No writes to production or deployment.
 - Stage 5 can be considered validated only after TypeScript checks and the full Emulator CI suite pass, and the resulting test report is reviewed.
 - Any future persistence or migration executor requires a separate design review, Emulator transaction/concurrency tests, and explicit authorization before production access.
+
+
+## Stage 6 — Atomic transaction and concurrency validation
+
+**Status:** Emulator-only test model; no application or Cloud Functions executor  
+**Branch:** `qhse-pro-development`  
+**Allowed environment:** `demo-qhse-pro-security-test` with local Firestore Emulator  
+**Production reads/writes, migration execution, and deployment:** prohibited
+
+### Objective
+
+Validate the Firestore transaction contract required by any separately authorized future migration. Stage 6 adds a test-only transaction harness under `tests/security/`; it is not imported by application code or Cloud Functions and is not a reusable production command.
+
+### Transaction contract modeled by the test harness
+
+For each bounded manifest batch, the test harness performs the following inside one Firestore transaction:
+
+1. Read the run marker and every target organization document before queuing any writes.
+2. If the run marker already exists, compare its calculation version and complete candidate set. Return `ALREADY_APPLIED` only when every current organization value still equals the recorded proposed value; otherwise return `CONFLICT`.
+3. For a new run, require every organization document to exist, retain the exact source subscription status and expiry from the Preview, and still have no `subscriptionAccessUntil` field. Field absence is checked separately from a stored `null`.
+4. If any precondition fails, return `CONFLICT` without writing any organization or run marker.
+5. If all preconditions pass, queue the proposed deadline updates and a run marker in the reserved Emulator-only collection `__stage6EmulatorRuns`, in the same transaction.
+6. The test-only fault-injection case throws after writes are queued but before commit, proving that neither the organization updates nor the run marker becomes visible.
+
+The harness returns only `APPLIED`, `ALREADY_APPLIED`, or `CONFLICT`. It does not implement retry orchestration outside Firestore's transaction retry mechanism, persistence in production, rollback, or a migration runner.
+
+### Concurrency and atomicity test matrix
+
+`tests/security/subscription-backfill-transaction-emulator.test.ts` covers:
+
+- Organization deadline and run marker commit together.
+- Repeating the same run is idempotent.
+- Two concurrent requests with the same run ID produce one application and one idempotent result.
+- Two competing run IDs targeting the same organization produce one application and one conflict.
+- A source status or expiry changed after Preview is rejected.
+- A multi-organization batch with one stale candidate writes none of its candidates.
+- An aborted transaction leaves neither organization changes nor a run marker.
+- An existing target field, including explicit `null`, is never overwritten.
+- Reusing a run ID with a different candidate manifest is a conflict.
+- A concurrent subscription renewal remains authoritative regardless of transaction commit order.
+
+### Important scope limitations
+
+- The test harness uses the Firebase client SDK against the local Firestore Emulator with rules disabled for synthetic fixtures. It validates Firestore transaction semantics, not production Admin SDK authorization, IAM, service-account isolation, or deployed Cloud Functions behavior.
+- `__stage6EmulatorRuns` is a test-only collection name and must not be treated as an approved production schema.
+- A Firestore transaction is atomic only for the documents in that transaction. A future large migration must use bounded batches, with independently recorded batch states and resumable/idempotent orchestration; it cannot claim one global atomic transaction across an unbounded tenant inventory.
+- The transaction must re-read and revalidate current status, expiry, and field absence on every retry. A later renewal or other change must result in a conflict or be preserved by the competing trusted transaction.
+- The production writer, durable immutable manifest, rollback transaction, IAM design, and operational runbook remain out of scope and require a separate review and explicit authorization.
+
+### Stage 6 exit criteria
+
+Stage 6 is validated only when TypeScript checks, Firestore Rules lint, and the complete isolated Emulator CI suite pass, and the test report is reviewed. A successful CI run is evidence for this test model only; it does not authorize or perform any production backfill or deployment.
