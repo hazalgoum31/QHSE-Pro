@@ -11,7 +11,8 @@
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules",
     "test:security": "firebase emulators:exec --project demo-qhse-pro-security-test --only firestore,auth,functions \"vitest run --reporter=verbose\"",
-    "test:security:vitest": "vitest run"
+    "test:security:vitest": "vitest run",
+    "preview:subscriptions:emulator": "tsx functions/scripts/subscription-inventory-preview.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
