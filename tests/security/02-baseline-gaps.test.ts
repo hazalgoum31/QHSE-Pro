@@ -96,14 +96,31 @@ describe('Phase 1 — Privileged Subscription Writes Denied to Clients', () => {
     await assertFails(batch.commit());
   });
 
-  it('SEC-03 [CRITICAL GAP]: user of an expired organization can still read and write operational data via API', async () => {
-    const expiredAdmin = authedDb(testEnv, IDENTITIES.expiredOrgCAdmin);
+  it('SEC-03 [FIXED]: expired subscription blocks operational reads and writes even if status is stale', async () => {
+    // Simulate a stale active status: expiry timestamp must remain the decisive access boundary.
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(
+        doc(asFirestore(ctx), 'organizations', IDS.orgCExpired),
+        { subscriptionStatus: 'active' },
+        { merge: true },
+      );
+    });
 
-    // BASELINE GAP: hasActiveProfile() only checks user status, not org subscription; Phase 2 MUST assertFails
-    await assertSucceeds(getDoc(doc(expiredAdmin, 'risks', IDS.riskC1)));
-    await assertSucceeds(
+    const expiredAdmin = authedDb(testEnv, IDENTITIES.expiredOrgCAdmin);
+    await assertFails(getDoc(doc(expiredAdmin, 'risks', IDS.riskC1)));
+    await assertFails(
       updateDoc(doc(expiredAdmin, 'risks', IDS.riskC1), {
-        reviewNote: 'Written while org subscription is expired',
+        reviewNote: 'Must be denied after subscription expiry',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // Positive control: a tenant whose access deadline is still in the future remains operational.
+    const activeAdmin = authedDb(testEnv, IDENTITIES.orgAAdmin);
+    await assertSucceeds(getDoc(doc(activeAdmin, 'risks', IDS.riskA1)));
+    await assertSucceeds(
+      updateDoc(doc(activeAdmin, 'risks', IDS.riskA1), {
+        reviewNote: 'Active subscription remains operational',
         updatedAt: serverTimestamp(),
       })
     );
