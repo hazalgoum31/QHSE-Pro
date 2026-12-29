@@ -51,7 +51,11 @@ function isCalendarDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-function isCandidate(row: SubscriptionBackfillPreviewRow): boolean {
+type ManifestCandidateRow = SubscriptionBackfillPreviewRow & {
+  decision: 'SET_FUTURE_DEADLINE' | 'SET_HISTORICAL_DEADLINE';
+};
+
+function isCandidate(row: SubscriptionBackfillPreviewRow): row is ManifestCandidateRow {
   return row.decision === 'SET_FUTURE_DEADLINE' ||
     row.decision === 'SET_HISTORICAL_DEADLINE';
 }
