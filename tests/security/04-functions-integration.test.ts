@@ -4,6 +4,7 @@ const PROJECT_ID = 'demo-qhse-pro-security-test';
 const AUTH_URL = 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1';
 const FUNCTIONS_URL = `http://127.0.0.1:5001/${PROJECT_ID}/us-central1`;
 const API_KEY = 'fake-api-key';
+const TEST_PASSWORD = 'Test-only-Password-123!';
 
 type CallableResponse = {
   ok: boolean;
@@ -15,7 +16,7 @@ async function createEmulatorUser(email: string, verifyEmail: boolean): Promise<
   const created = await fetch(`${AUTH_URL}/accounts:signUp?key=${API_KEY}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email, password: 'Test-only-Password-123!', returnSecureToken: true }),
+    body: JSON.stringify({ email, password: TEST_PASSWORD, returnSecureToken: true }),
   });
   const account = await created.json() as { idToken?: string; error?: { message?: string } };
   if (!created.ok || !account.idToken) {
@@ -28,11 +29,22 @@ async function createEmulatorUser(email: string, verifyEmail: boolean): Promise<
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ idToken: account.idToken, emailVerified: true, returnSecureToken: true }),
   });
-  const verified = await updated.json() as { idToken?: string; error?: { message?: string } };
-  if (!updated.ok || !verified.idToken) {
-    throw new Error(`Auth Emulator verification failed: ${verified.error?.message || updated.status}`);
+  const updateResult = await updated.json() as { error?: { message?: string } };
+  if (!updated.ok) {
+    throw new Error(`Auth Emulator email verification failed: ${updateResult.error?.message || updated.status}`);
   }
-  return verified.idToken;
+
+  // Re-authenticate after changing emailVerified so the ID token carries the updated claim.
+  const signedIn = await fetch(`${AUTH_URL}/accounts:signInWithPassword?key=${API_KEY}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email, password: TEST_PASSWORD, returnSecureToken: true }),
+  });
+  const refreshed = await signedIn.json() as { idToken?: string; error?: { message?: string } };
+  if (!signedIn.ok || !refreshed.idToken) {
+    throw new Error(`Auth Emulator re-authentication failed: ${refreshed.error?.message || signedIn.status}`);
+  }
+  return refreshed.idToken;
 }
 
 let cachedPlatformOwnerToken: string | undefined;
@@ -128,7 +140,7 @@ describe('Cloud Functions integration — Firebase Emulator only', () => {
   }, 60000);
 
   it('rejects invalid voucher issuance parameters', async () => {
-    const ownerToken = await createEmulatorUser('hamouda14250@gmail.com', true);
+    const ownerToken = await platformOwnerToken();
     const response = await callFunction('createSubscriptionVouchers', {
       count: 11,
       plan: 'annual',
