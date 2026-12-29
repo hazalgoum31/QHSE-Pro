@@ -497,6 +497,79 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
     expect(auditEvents.filter((event) => event.eventType === 'ROLLBACK_COMPLETED')).toHaveLength(1);
   });
 
+  it('RB-06 [BACKFILL/ROLLBACK RACE]: only the operation holding the run-state transition may proceed', async () => {
+    const recIds = await seedFiveEligibleOrgs();
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 20 });
+
+    const createStoppedRun = async (runId: string) => {
+      const stopped = await executeBackfill(adminDb, MIGRATION_EXECUTOR, snapshot, {
+        runId,
+        stopPolicy: { batchSize: 2, maxFailures: 0, maxConflicts: 0 },
+        hooks: {
+          onSimulateOrgFailure: async (orgId) => {
+            if (orgId === recIds[2]) throw new Error('RACE_TEST_STOP');
+          },
+        },
+      });
+      expect(stopped.status).toBe('STOPPED');
+    };
+
+    // Case A: resumeBackfill wins the RUNNING transition. Rollback must be denied
+    // while the resumed forward operation is held at its first batch boundary.
+    const resumeWinsRunId = 'run-race-resume-wins';
+    await createStoppedRun(resumeWinsRunId);
+    let resumeEntered!: () => void;
+    let releaseResume!: () => void;
+    const resumeStarted = new Promise<void>((resolve) => { resumeEntered = resolve; });
+    const resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+
+    const forwardPromise = resumeBackfill(adminDb, MIGRATION_EXECUTOR, resumeWinsRunId, {
+      hooks: {
+        beforeBatchStart: async () => {
+          resumeEntered();
+          await resumeGate;
+        },
+      },
+    });
+    await resumeStarted;
+    await expect(
+      executeRollback(adminDb, ROLLBACK_EXECUTOR, resumeWinsRunId)
+    ).rejects.toThrow(/A running Backfill must stop before rollback can begin/);
+    releaseResume();
+    const forwardResult = await forwardPromise;
+    expect(forwardResult.status).toBe('COMPLETED');
+
+    // Case B: rollback wins the ROLLING_BACK transition. Forward resume must be
+    // denied while rollback is held before its atomic finalization transaction.
+    const rollbackWinsRunId = 'run-race-rollback-wins';
+    await createStoppedRun(rollbackWinsRunId);
+    let rollbackEntered!: () => void;
+    let releaseRollback!: () => void;
+    const rollbackStarted = new Promise<void>((resolve) => { rollbackEntered = resolve; });
+    const rollbackGate = new Promise<void>((resolve) => { releaseRollback = resolve; });
+
+    const rollbackPromise = executeRollback(adminDb, ROLLBACK_EXECUTOR, rollbackWinsRunId, {
+      hooks: {
+        beforeFinalize: async () => {
+          rollbackEntered();
+          await rollbackGate;
+        },
+      },
+    });
+    await rollbackStarted;
+    await expect(
+      resumeBackfill(adminDb, MIGRATION_EXECUTOR, rollbackWinsRunId)
+    ).rejects.toThrow(BackfillRunStateError);
+    releaseRollback();
+    const rollbackResult = await rollbackPromise;
+    expect(rollbackResult.restoredCount).toBeGreaterThan(0);
+
+    const resumeWinsState = (await adminDb.collection('backfillRuns').doc(resumeWinsRunId).get()).data()!;
+    const rollbackWinsState = (await adminDb.collection('backfillRuns').doc(rollbackWinsRunId).get()).data()!;
+    expect(resumeWinsState.status).toBe('COMPLETED');
+    expect(rollbackWinsState.status).toBe('ROLLBACK_COMPLETED');
+  });
+
   it('RB-03 [INTERRUPTED ROLLBACK]: resumes only through the explicit recovery operation', async () => {
     const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 10 });
     const runId = 'run-interrupted-rollback-recovery';
