@@ -149,7 +149,16 @@ describe('Phase 0 — Multi-Tenant Isolation, Site RBAC & Dirty Dozen Baseline',
       })
     );
 
-    // #10 Unauthorized risk archival by site manager
+    // Positive control: the assigned site manager may edit an allowed review field.
+    await assertSucceeds(
+      updateDoc(doc(mgr, 'risks', IDS.riskA1), {
+        reviewNote: 'Stage 7 permitted review update',
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    // #10 Unauthorized risk archival by site manager remains denied.
+    // The paired positive control ensures the denial is not caused by rule-evaluation exhaustion.
     await assertFails(
       updateDoc(doc(mgr, 'risks', IDS.riskA1), {
         status: 'archived',
