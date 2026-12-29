@@ -35,6 +35,15 @@ async function createEmulatorUser(email: string, verifyEmail: boolean): Promise<
   return verified.idToken;
 }
 
+let cachedPlatformOwnerToken: string | undefined;
+
+async function platformOwnerToken(): Promise<string> {
+  if (!cachedPlatformOwnerToken) {
+    cachedPlatformOwnerToken = await createEmulatorUser('hamouda14250@gmail.com', true);
+  }
+  return cachedPlatformOwnerToken;
+}
+
 async function callFunction(
   name: string,
   data: Record<string, unknown>,
@@ -86,7 +95,7 @@ describe('Cloud Functions integration — Firebase Emulator only', () => {
   it('creates an organization and permits a voucher to be redeemed only once', async () => {
     const suffix = Date.now();
     const orgToken = await createEmulatorUser(`org-admin-${suffix}@example.test`, true);
-    const ownerToken = await createEmulatorUser('hamouda14250@gmail.com', true);
+    const ownerToken = await platformOwnerToken();
 
     const createdOrg = await callFunction('createSelfServiceOrganization', {
       name: `Emulator Integration Org ${suffix}`,
@@ -110,18 +119,12 @@ describe('Cloud Functions integration — Firebase Emulator only', () => {
     const codes = issued.body.result?.codes as string[] | undefined;
     expect(codes).toHaveLength(1);
 
-    const redeem = await callFunction('redeemSubscriptionVoucher', {
-      orgId,
-      code: codes?.[0],
-    }, orgToken);
-    expect(redeem.ok).toBe(true);
-
-    const replay = await callFunction('redeemSubscriptionVoucher', {
-      orgId,
-      code: codes?.[0],
-    }, orgToken);
-    expect(replay.ok).toBe(false);
-    expect(replay.body.error?.status).toBe('FAILED_PRECONDITION');
+    const attempts = await Promise.all([
+      callFunction('redeemSubscriptionVoucher', { orgId, code: codes?.[0] }, orgToken),
+      callFunction('redeemSubscriptionVoucher', { orgId, code: codes?.[0] }, orgToken),
+    ]);
+    expect(attempts.filter((attempt) => attempt.ok)).toHaveLength(1);
+    expect(attempts.filter((attempt) => !attempt.ok)).toHaveLength(1);
   }, 60000);
 
   it('rejects invalid voucher issuance parameters', async () => {
