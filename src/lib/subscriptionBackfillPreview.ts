@@ -27,6 +27,7 @@ export interface SubscriptionBackfillPreviewRow {
   status: string;
   subscriptionExpiresAt: string | null;
   currentAccessUntil: 'MISSING' | 'PRESENT';
+  currentAccessUntilValue: string | null;
   proposedAccessUntil: string | null;
   decision: SubscriptionBackfillDecision;
   reason: string;
@@ -44,6 +45,27 @@ function isIsoCalendarDate(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const parsed = new Date(value + 'T00:00:00.000Z');
   return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function existingDeadlineAsIso(value: unknown): string | null {
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  }
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const candidate = value as { toDate?: () => Date; seconds?: number; _seconds?: number; nanoseconds?: number; _nanoseconds?: number };
+    if (typeof candidate.toDate === 'function') {
+      const date = candidate.toDate();
+      return date instanceof Date && Number.isFinite(date.getTime()) ? date.toISOString() : null;
+    }
+    const seconds = candidate.seconds ?? candidate._seconds;
+    const nanos = candidate.nanoseconds ?? candidate._nanoseconds ?? 0;
+    if (typeof seconds === 'number' && typeof nanos === 'number') {
+      const date = new Date(seconds * 1000 + Math.floor(nanos / 1_000_000));
+      return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+    }
+  }
+  return null;
 }
 
 function nextUtcDay(date: string): string {
@@ -114,6 +136,7 @@ export function buildSubscriptionBackfillPreview(
       status,
       subscriptionExpiresAt: expiry,
       currentAccessUntil: hasCurrentValue ? 'PRESENT' : 'MISSING',
+      currentAccessUntilValue: hasCurrentValue ? existingDeadlineAsIso(org.subscriptionAccessUntil) : null,
       proposedAccessUntil,
       decision,
       reason,
