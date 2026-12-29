@@ -1,11 +1,17 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { doc, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
+import { deleteApp, initializeApp, type App } from 'firebase-admin/app';
+import { getFirestore } from 'firebase-admin/firestore';
 import { Timestamp, type Firestore as AdminFirestore } from 'firebase-admin/firestore';
 import {
   ALLOWED_EMULATOR_PROJECT_ID,
   assertEmulatorOnly,
   BackfillConsistencyError,
+  BackfillAuthorizationError,
+  BackfillRunStateError,
+  computeManifestHash,
+  parseIsoDateToMillis,
   createInventoryPreview,
   EmulatorGuardError,
   executeBackfill,
@@ -22,22 +28,15 @@ import {
   IDS,
   seedBaselineFixtures,
   serverTimestamp,
+  createTestBackfillActor,
 } from './emulatorHelpers';
 
-const PREVIEW_ACTOR: BackfillActor = {
-  actorId: 'ops-preview-reader-01',
-  role: 'PREVIEW_READER',
-  email: 'preview@qhse-ops.example',
-};
-
-const MIGRATION_ACTOR: BackfillActor = {
-  actorId: 'ops-migration-exec-01',
-  role: 'MIGRATION_EXECUTOR',
-  email: 'migrator@qhse-ops.example',
-};
+let PREVIEW_ACTOR: BackfillActor;
+let MIGRATION_ACTOR: BackfillActor;
 
 let testEnv: RulesTestEnvironment;
 let adminDb: AdminFirestore;
+let unregisteredApp: App | undefined;
 
 async function seedExtraLegacyOrgs(): Promise<void> {
   const now = Timestamp.now();
@@ -73,10 +72,13 @@ async function seedExtraLegacyOrgs(): Promise<void> {
 beforeAll(async () => {
   testEnv = await createEmulatorEnv();
   adminDb = getEmulatorAdminDb(ALLOWED_EMULATOR_PROJECT_ID);
+  PREVIEW_ACTOR = await createTestBackfillActor('PREVIEW_READER', 'ops-preview-reader-01', 'preview@qhse-ops.example');
+  MIGRATION_ACTOR = await createTestBackfillActor('MIGRATION_EXECUTOR', 'ops-migration-exec-01', 'migrator@qhse-ops.example');
 });
 
 afterAll(async () => {
   await testEnv?.cleanup();
+  if (unregisteredApp) await deleteApp(unregisteredApp);
 });
 
 beforeEach(async () => {
@@ -97,6 +99,10 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
 
       delete process.env.FIRESTORE_EMULATOR_HOST;
       expect(() => assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID)).toThrow(EmulatorGuardError);
+      process.env.FIRESTORE_EMULATOR_HOST = originalHost || '127.0.0.1:8080';
+      unregisteredApp = initializeApp({ projectId: ALLOWED_EMULATOR_PROJECT_ID }, 'unregistered-backfill-test-app');
+      const unregisteredDb = getFirestore(unregisteredApp);
+      expect(() => assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID, unregisteredDb)).toThrow(EmulatorGuardError);
     } finally {
       if (originalHost !== undefined) {
         process.env.FIRESTORE_EMULATOR_HOST = originalHost;
@@ -120,6 +126,7 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
     expect(snapshot.eligibleCount).toBe(4);
     expect(snapshot.skippedCount).toBe(1);
 
+    expect(parseIsoDateToMillis('2026-02-31', true)).toBeNull();
     const invalidEntry = snapshot.entries.find((e) => e.orgId === 'org-epsilon-invalid');
     expect(invalidEntry?.eligible).toBe(false);
     expect(invalidEntry?.skipReason).toBe('INVALID_SUBSCRIPTION_EXPIRY');
@@ -352,4 +359,34 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
       })
     );
   });
+
+  it('BF-02 [MANIFEST AUTHORITY]: rejects a forged payload even when the caller recomputes its SHA-256 hash', async () => {
+    const trusted = await createInventoryPreview(adminDb, PREVIEW_ACTOR, { pageSize: 10 });
+    const forgedEntries = trusted.entries.map((entry, index) => index === 0
+      ? { ...entry, preImage: { ...entry.preImage, subscriptionExpiresAt: '2099-12-31' } }
+      : entry);
+    const forged = {
+      ...trusted,
+      entries: forgedEntries,
+      manifestHash: computeManifestHash(trusted.snapshotId, trusted.consistent, forgedEntries),
+    };
+
+    await expect(
+      executeBackfill(adminDb, MIGRATION_ACTOR, forged, { runId: 'run-forged-rehashed-manifest' })
+    ).rejects.toThrow(BackfillConsistencyError);
+
+    const orgA = (await adminDb.collection('organizations').doc(IDS.orgA).get()).data()!;
+    expect(orgA.subscriptionBackfillVersion).toBeUndefined();
+  });
+
+  it('AT-01 [STOP POLICY]: rejects a zero batch size before starting execution', async () => {
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_ACTOR, { pageSize: 10 });
+    await expect(
+      executeBackfill(adminDb, MIGRATION_ACTOR, snapshot, {
+        runId: 'run-invalid-batch-size',
+        stopPolicy: { batchSize: 0 },
+      })
+    ).rejects.toThrow(BackfillRunStateError);
+  });
+
 });

@@ -9,6 +9,7 @@ import {
   attemptModifyAuditLog,
   BackfillAuditImmutableError,
   BackfillAuthorizationError,
+  BackfillRunStateError,
   createInventoryPreview,
   executeBackfill,
   executeRollback,
@@ -24,27 +25,13 @@ import {
   IDENTITIES,
   IDS,
   seedBaselineFixtures,
+  createTestBackfillActor,
 } from './emulatorHelpers';
 
-const PREVIEW_READER: BackfillActor = {
-  actorId: 'actor-preview-reader',
-  role: 'PREVIEW_READER',
-};
-
-const MIGRATION_EXECUTOR: BackfillActor = {
-  actorId: 'actor-migration-executor',
-  role: 'MIGRATION_EXECUTOR',
-};
-
-const ROLLBACK_EXECUTOR: BackfillActor = {
-  actorId: 'actor-rollback-executor',
-  role: 'ROLLBACK_EXECUTOR',
-};
-
-const AUDIT_READER: BackfillActor = {
-  actorId: 'actor-audit-reader',
-  role: 'AUDIT_READER',
-};
+let PREVIEW_READER: BackfillActor;
+let MIGRATION_EXECUTOR: BackfillActor;
+let ROLLBACK_EXECUTOR: BackfillActor;
+let AUDIT_READER: BackfillActor;
 
 let testEnv: RulesTestEnvironment;
 let adminDb: AdminFirestore;
@@ -74,6 +61,10 @@ async function seedFiveEligibleOrgs(): Promise<string[]> {
 beforeAll(async () => {
   testEnv = await createEmulatorEnv();
   adminDb = getEmulatorAdminDb(ALLOWED_EMULATOR_PROJECT_ID);
+  PREVIEW_READER = await createTestBackfillActor('PREVIEW_READER', 'actor-preview-reader', 'preview.reader@qhse-ops.example');
+  MIGRATION_EXECUTOR = await createTestBackfillActor('MIGRATION_EXECUTOR', 'actor-migration-executor', 'migration.exec@qhse-ops.example');
+  ROLLBACK_EXECUTOR = await createTestBackfillActor('ROLLBACK_EXECUTOR', 'actor-rollback-executor', 'rollback.exec@qhse-ops.example');
+  AUDIT_READER = await createTestBackfillActor('AUDIT_READER', 'actor-audit-reader', 'audit.reader@qhse-ops.example');
 });
 
 afterAll(async () => {
@@ -199,7 +190,10 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
       BackfillAuthorizationError
     );
 
-    // Invalid / missing actor identity is rejected
+    // Caller-created or cloned role objects are rejected even when their fields look valid.
+    await expect(
+      createInventoryPreview(adminDb, { actorId: PREVIEW_READER.actorId, role: 'PREVIEW_READER' })
+    ).rejects.toThrow(BackfillAuthorizationError);
     await expect(
       createInventoryPreview(adminDb, { actorId: '', role: 'PREVIEW_READER' })
     ).rejects.toThrow(BackfillAuthorizationError);
@@ -369,4 +363,40 @@ describe('Stage 8 Remediation — RB-01, IAM-01, AUD-01, REC-01', () => {
     );
     expect(org1AppliedEvents).toHaveLength(1);
   });
+
+  it('RB-02 [STOPPED → ROLLBACK → RESUME]: rollback closes the forward-execution state and blocks resume', async () => {
+    const recIds = await seedFiveEligibleOrgs();
+    const snapshot = await createInventoryPreview(adminDb, PREVIEW_READER, { pageSize: 20 });
+    const runId = 'run-rollback-resume-lock';
+    const stopped = await executeBackfill(adminDb, MIGRATION_EXECUTOR, snapshot, {
+      runId,
+      stopPolicy: { batchSize: 2, maxFailures: 0, maxConflicts: 0 },
+      hooks: {
+        onSimulateOrgFailure: async (orgId) => {
+          if (orgId === recIds[2]) throw new Error('INJECTED_STOP_BEFORE_ROLLBACK');
+        },
+      },
+    });
+    expect(stopped.status).toBe('STOPPED');
+
+    const rollbackResult = await executeRollback(adminDb, ROLLBACK_EXECUTOR, runId);
+    expect(rollbackResult.restoredCount).toBeGreaterThan(0);
+
+    const runAfterRollback = (await adminDb.collection('backfillRuns').doc(runId).get()).data()!;
+    expect(runAfterRollback.status).toBe('ROLLBACK_COMPLETED');
+    expect(runAfterRollback.stateHistory.map((entry: { toStatus: string }) => entry.toStatus)).toContain('ROLLING_BACK');
+    expect(runAfterRollback.stateHistory.map((entry: { toStatus: string }) => entry.toStatus)).toContain('ROLLBACK_COMPLETED');
+
+    await expect(
+      resumeBackfill(adminDb, MIGRATION_EXECUTOR, runId)
+    ).rejects.toThrow(BackfillRunStateError);
+
+    for (const id of rollbackResult.results.filter((item) => item.outcome === 'RESTORE_ORIGINAL').map((item) => item.orgId)) {
+      const org = (await adminDb.collection('organizations').doc(id).get()).data()!;
+      expect(org.subscriptionBackfillVersion).toBeUndefined();
+      expect(org.subscriptionStartsAtTs).toBeUndefined();
+      expect(org.subscriptionExpiresAtTs).toBeUndefined();
+    }
+  });
+
 });
