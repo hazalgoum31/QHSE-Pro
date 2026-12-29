@@ -1,0 +1,84 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { getApps, initializeApp } from 'firebase-admin/app';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { collection, doc, getDocs, setDoc } from 'firebase/firestore';
+import { asFirestore, createEmulatorEnv, seedBaselineFixtures } from './emulatorHelpers';
+import { readOrganizationInventory } from '../../functions/scripts/subscription-inventory-preview';
+
+const PROJECT_ID = 'demo-qhse-pro-security-test';
+let testEnv: Awaited<ReturnType<typeof createEmulatorEnv>>;
+let adminDb: Firestore;
+let appName: string;
+
+beforeAll(async () => {
+  testEnv = await createEmulatorEnv();
+  appName = 'subscription-inventory-test';
+  const app = getApps().find((item) => item.name === appName)
+    ?? initializeApp({ projectId: PROJECT_ID }, appName);
+  adminDb = getFirestore(app);
+});
+
+afterAll(async () => {
+  await testEnv?.cleanup();
+  const app = getApps().find((item) => item.name === appName);
+  if (app) await app.delete();
+});
+
+beforeEach(async () => {
+  await testEnv.clearFirestore();
+});
+
+describe('Read-only subscription inventory adapter — Emulator only', () => {
+  it('reads every organization across multiple pages in stable ID order', async () => {
+    await seedBaselineFixtures(testEnv);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = asFirestore(ctx);
+      for (const id of ['inventory-c', 'inventory-a', 'inventory-b']) {
+        await setDoc(doc(db, 'organizations', id), {
+          subscriptionStatus: 'active',
+          subscriptionExpiresAt: '2027-03-31',
+        });
+      }
+    });
+
+    const rows = await readOrganizationInventory(adminDb, { asOfDate: '2026-12-29', pageSize: 2 });
+    const ids = rows.map((row) => row.id);
+    expect(ids).toHaveLength(6);
+    expect(ids).toEqual([...ids].sort());
+    expect(ids).toContain('inventory-a');
+    expect(ids).toContain('inventory-b');
+    expect(ids).toContain('inventory-c');
+  });
+
+  it('returns an empty inventory for an empty organizations collection', async () => {
+    await expect(readOrganizationInventory(adminDb, {
+      asOfDate: '2026-12-29',
+      pageSize: 2,
+    })).resolves.toEqual([]);
+  });
+
+  it('does not mutate organization documents while reading inventory', async () => {
+    await seedBaselineFixtures(testEnv);
+    const beforeSnapshot = await getDocs(collection(asFirestore(testEnv.unauthenticatedContext()), 'organizations'));
+    const before = beforeSnapshot.docs.map((item) => ({
+      id: item.id,
+      data: item.data(),
+    }));
+
+    await readOrganizationInventory(adminDb, { asOfDate: '2026-12-29', pageSize: 1 });
+
+    const afterSnapshot = await getDocs(collection(asFirestore(testEnv.unauthenticatedContext()), 'organizations'));
+    const after = afterSnapshot.docs.map((item) => ({
+      id: item.id,
+      data: item.data(),
+    }));
+    expect(after).toEqual(before);
+  });
+
+  it('rejects invalid page sizes before issuing reads', async () => {
+    await expect(readOrganizationInventory(adminDb, {
+      asOfDate: '2026-12-29',
+      pageSize: 0,
+    })).rejects.toThrow(/pageSize/);
+  });
+});
