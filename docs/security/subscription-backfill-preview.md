@@ -72,3 +72,43 @@ Preview itself needs no rollback because it performs no writes. A future migrati
 - `firestore.rules`: organization create is denied to clients; client updates are restricted to name/slug/access metadata and timestamps, excluding all subscription fields.
 
 Any additional writer discovered by repository-wide search must be classified before a future migration. No production inventory is possible from source code alone.
+
+
+## Emulator-only inventory adapter (Stage 3)
+
+The repository now includes `functions/scripts/subscription-inventory-preview.ts`, a command-line read adapter that reads only the `organizations` collection through Firebase Admin SDK and passes the minimal fields to the pure Preview function.
+
+### Hard safety gate
+
+The command refuses to start unless both conditions are true:
+
+- `FIRESTORE_EMULATOR_HOST` points to `localhost` or `127.0.0.1`.
+- `GCLOUD_PROJECT` (or `GOOGLE_CLOUD_PROJECT`) equals `demo-qhse-pro-security-test`.
+
+This deliberately prevents this stage's tool from connecting to a live Firebase project. It is not a production inventory utility and must not be repurposed by removing the guard as part of this stage.
+
+### Run against the Emulator
+
+Start the Firestore Emulator with the isolated demo project, then run:
+
+```bash
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 GCLOUD_PROJECT=demo-qhse-pro-security-test npm run preview:subscriptions:emulator -- --as-of-date 2026-12-29 --page-size 200
+```
+
+To write a local JSON report, add a new, non-existing output path:
+
+```bash
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 GCLOUD_PROJECT=demo-qhse-pro-security-test npm run preview:subscriptions:emulator -- --as-of-date 2026-12-29 --page-size 200 --output ./subscription-inventory-preview.json
+```
+
+The output file is created exclusively (`wx`); an existing file is never overwritten. The report contains organization IDs and subscription metadata only, not organization names, emails, phone numbers, or operational records. Treat even this reduced report as sensitive.
+
+### Read-only and pagination controls
+
+- Reads are ordered by Firestore document ID and use cursor-based pages (default 200, maximum 500).
+- The adapter exposes no write operation and contains no `set`, `update`, `delete`, batch-write, or transaction-write call.
+- The CLI is protected by an Emulator-only project/host check.
+- Tests cover multiple pages, stable ordering, an empty collection, invalid page size, and before/after equality of organization documents.
+- The pure Preview calculation remains the only source of classification and deadline logic.
+
+This stage does not query a production database, create a production report, execute a backfill, or change Firestore data. Those activities remain prohibited until separately reviewed and explicitly authorized.
