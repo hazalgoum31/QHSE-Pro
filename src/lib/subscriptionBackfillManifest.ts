@@ -51,6 +51,13 @@ function isCalendarDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
+/** Mirrors Preview's exclusive deadline calculation: midnight UTC after expiry. */
+function expectedAccessUntil(expiry: string): string {
+  const date = new Date(expiry + 'T00:00:00.000Z');
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString();
+}
+
 type ManifestCandidateRow = SubscriptionBackfillPreviewRow & {
   decision: 'SET_FUTURE_DEADLINE' | 'SET_HISTORICAL_DEADLINE';
 };
@@ -95,6 +102,17 @@ export function buildSubscriptionBackfillManifest(
     }
     if (!isCalendarDate(row.subscriptionExpiresAt) || !isCanonicalIsoTimestamp(row.proposedAccessUntil)) {
       throw new Error('Manifest candidate contains an invalid source expiry or proposed deadline.');
+    }
+
+    const expectedDeadline = expectedAccessUntil(row.subscriptionExpiresAt);
+    if (row.proposedAccessUntil !== expectedDeadline) {
+      throw new Error('Proposed deadline does not match the exclusive UTC deadline derived from source expiry.');
+    }
+    const expectedDecision = row.subscriptionExpiresAt < preview.asOfDate
+      ? 'SET_HISTORICAL_DEADLINE'
+      : 'SET_FUTURE_DEADLINE';
+    if (row.decision !== expectedDecision) {
+      throw new Error('Manifest decision does not match source expiry and Preview as-of date.');
     }
 
     return Object.freeze({
