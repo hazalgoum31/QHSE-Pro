@@ -100,6 +100,34 @@ export interface PlatformUpdate {
   createdAt?: Timestamp | string;
 }
 
+/**
+ * Anonymous opinion poll / alert survey broadcast by Central Administration.
+ */
+export interface PlatformPoll {
+  id: string;
+  question: string;
+  options: string[];
+  allowRating: boolean;
+  allowComment: boolean;
+  active: boolean;
+  publishedAt: string;
+  ownerId: string;
+  createdAt?: Timestamp | string;
+}
+
+/**
+ * Strictly anonymous poll response.
+ * Contains ZERO uid, email, orgId, orgName, or slug.
+ */
+export interface PlatformPollResponse {
+  id: string;
+  pollId: string;
+  optionIndex: number;
+  rating?: number;
+  comment?: string;
+  createdAt?: Timestamp | string;
+}
+
 export interface OrgRequest {
   id: string;
   orgName: string;

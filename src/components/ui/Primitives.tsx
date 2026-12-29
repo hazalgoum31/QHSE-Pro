@@ -45,13 +45,13 @@ export function KpiTile({
   const valueTone = {
     default: 'text-slate-900 dark:text-slate-50',
     teal: 'text-teal-700 dark:text-teal-400',
-    amber: 'text-amber-700 dark:text-amber-400',
+    amber: 'text-slate-700 dark:text-slate-200',
     red: 'text-red-700 dark:text-red-400',
-    emerald: 'text-emerald-700 dark:text-emerald-400',
+    emerald: 'text-teal-700 dark:text-teal-400',
   }[tone];
 
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6">
       <div className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
         {label}
       </div>
@@ -85,9 +85,9 @@ export function FilterTabs<T extends string>({
             key={tab.id}
             type="button"
             onClick={() => onChange(tab.id)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
+            className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
               isActive
-                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-sm'
+                ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 border border-slate-200 dark:border-slate-700'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
@@ -114,10 +114,10 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center">
+    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 text-center">
       <p className="text-sm font-medium text-slate-800 dark:text-slate-200">{title}</p>
       {body && <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">{body}</p>}
-      {action && <div className="mt-5 flex justify-center">{action}</div>}
+      {action && <div className="mt-4 flex justify-center">{action}</div>}
     </div>
   );
 }
@@ -144,13 +144,13 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60"
       role="dialog"
       aria-modal="true"
       aria-label={title}
     >
-      <div className={`w-full ${maxW} max-h-[90vh] flex flex-col bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-xl`}>
-        <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
+      <div className={`w-full ${maxW} max-h-[90vh] flex flex-col bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden`}>
+        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50 truncate">
             {title}
           </h2>
@@ -158,12 +158,12 @@ export function Modal({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto flex-1">{children}</div>
+        <div className="p-6 overflow-y-auto flex-1">{children}</div>
       </div>
     </div>
   );
@@ -200,14 +200,14 @@ export function statusColorClass(status: string): string {
     case 'active':
     case 'passed':
     case 'closed':
-      return 'text-emerald-700 dark:text-emerald-400';
+      return 'text-teal-700 dark:text-teal-400';
     case 'needs_maintenance':
     case 'in_progress':
     case 'investigating':
     case 'high':
     case 'review_due':
     case 'completed':
-      return 'text-amber-700 dark:text-amber-400';
+      return 'text-slate-700 dark:text-slate-300';
     case 'non_compliant':
     case 'out_of_service':
     case 'critical':

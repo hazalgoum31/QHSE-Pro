@@ -84,6 +84,35 @@
       },
       "required": ["version", "title", "summary", "category", "publishedAt", "ownerId", "createdAt"]
     },
+    "PlatformPoll": {
+      "title": "Anonymous Platform Poll",
+      "description": "Opinion poll or feedback survey broadcast to all verified subscribers.",
+      "type": "object",
+      "properties": {
+        "question": { "type": "string", "minLength": 3, "maxLength": 220 },
+        "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 6 },
+        "allowRating": { "type": "boolean" },
+        "allowComment": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "publishedAt": { "type": "string", "maxLength": 30 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["question", "options", "allowRating", "allowComment", "active", "publishedAt", "ownerId", "createdAt"]
+    },
+    "PlatformPollResponse": {
+      "title": "Anonymous Poll Response",
+      "description": "Zero-knowledge anonymous response containing no uid, email, orgId, orgName, or slug.",
+      "type": "object",
+      "properties": {
+        "pollId": { "type": "string", "maxLength": 128 },
+        "optionIndex": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "rating": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "comment": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pollId", "optionIndex", "createdAt"]
+    },
     "OrgRequest": {
       "title": "Organization Workspace Request",
       "description": "Prospective organization subscription request submitted via the landing page.",
@@ -520,6 +549,8 @@
     "/tenantMetrics/{metricId}": { "schema": { "$ref": "#/entities/TenantMetric" }, "description": "Strictly anonymous subscription metrics for platform owner counts." },
     "/subscriptionVouchers/{code}": { "schema": { "$ref": "#/entities/SubscriptionVoucher" }, "description": "Anonymous one-time activation vouchers." },
     "/platformUpdates/{updateId}": { "schema": { "$ref": "#/entities/PlatformUpdate" }, "description": "Automatic platform updates feed for all subscribers." },
+    "/platformPolls/{pollId}": { "schema": { "$ref": "#/entities/PlatformPoll" }, "description": "Anonymous opinion polls broadcast to all subscribers." },
+    "/platformPollResponses/{responseId}": { "schema": { "$ref": "#/entities/PlatformPollResponse" }, "description": "Zero-knowledge anonymous poll votes and feedback (no org or user identity)." },
     "/orgRequests/{reqId}": { "schema": { "$ref": "#/entities/OrgRequest" }, "description": "Legacy locked request collection." },
     "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "User profiles and RBAC org/site assignments." },
     "/admins/{userId}": { "schema": { "$ref": "#/entities/AdminMarker" }, "description": "Platform owner marker docs." },

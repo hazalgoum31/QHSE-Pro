@@ -20,7 +20,6 @@ import { getDaysUntilExpiry, isExpiringSoon } from '../../lib/rbac';
 import { formatTimestamp } from '../../lib/riskUtils';
 import type { Lang, Organization, QhseDataBundle, Site, UserProfile, UserRole, UserStatus } from '../../types/qhse';
 import { EmptyState, Field, FilterTabs, inputCls, Modal, PageHeader, primaryBtnCls, secondaryBtnCls, statusColorClass, textActionBtnCls } from '../ui/Primitives';
-import { PWAInstallButton } from '../ui/PWAInstallButton';
 
 interface Props {
   orgId: string;
@@ -41,7 +40,7 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
   const [showSecrets, setShowSecrets] = useState(false);
   const [voucherCode, setVoucherCode] = useState('');
   const [voucherError, setVoucherError] = useState('');
-  const [tab, setTab] = useState<'users' | 'sites' | 'backup' | 'activity'>('users');
+  const [tab, setTab] = useState<'users' | 'sites' | 'subscription' | 'backup' | 'activity'>('users');
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -306,111 +305,45 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
       />
 
       {organization && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
-          <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
-            <div className="space-y-1.5 min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <Lock className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
-                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">{organization.name}</span>
-                <span className="text-xs text-slate-400">·</span>
-                <span className={`text-xs font-medium ${expiring ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
-                  {organization.subscriptionStatus === 'trial' ? t.saas.subTrial : t.saas.subActive}
-                </span>
-                <span className="text-xs text-slate-400">·</span>
-                <span className="text-xs font-mono-num text-slate-600 dark:text-slate-400">
-                  {t.saas.expiresOn}: {organization.subscriptionExpiresAt} ({Math.max(0, daysLeft)} {t.saas.daysLeft})
-                </span>
-                <span className="text-xs text-slate-400">·</span>
-                <span className="text-xs font-mono-num text-slate-500">
-                  {bundle.sites.length}/{organization.maxSites} {t.admin.tabSites}
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                {t.saas.secretCredentialsWarning}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+        <div
+          className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+            expiring
+              ? 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30'
+              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+          }`}
+        >
+          <div className="flex items-center gap-2 flex-wrap text-xs">
+            <Lock className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400 shrink-0" />
+            <span className="font-semibold text-slate-900 dark:text-slate-100">{organization.name}</span>
+            <span className="text-slate-400">·</span>
+            <span className={expiring ? 'font-medium text-amber-700 dark:text-amber-400' : 'font-medium text-emerald-700 dark:text-emerald-400'}>
+              {organization.subscriptionStatus === 'trial' ? t.saas.subTrial : t.saas.subActive}
+            </span>
+            <span className="text-slate-400">·</span>
+            <span className="font-mono-num text-slate-600 dark:text-slate-400">
+              {t.saas.expiresOn}: {organization.subscriptionExpiresAt} ({Math.max(0, daysLeft)} {t.saas.daysLeft})
+            </span>
+            <span className="text-slate-400">·</span>
+            <span className="font-mono-num text-slate-500">
+              {bundle.sites.length}/{organization.maxSites} {t.admin.tabSites}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            {tab !== 'subscription' && (
               <button
                 type="button"
-                onClick={() => setShowSecrets((s) => !s)}
+                onClick={() => setTab('subscription')}
                 className={secondaryBtnCls}
               >
-                {showSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {showSecrets ? t.saas.hide : t.saas.reveal}
+                <KeyRound className="w-3.5 h-3.5" />
+                {lang === 'ar'
+                  ? 'الاشتراك والرابط السري'
+                  : lang === 'fr'
+                    ? 'Abonnement & accès'
+                    : 'Subscription & Access'}
               </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleRotateLink()}
-                className={secondaryBtnCls}
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                {t.saas.rotateLinkBtn}
-              </button>
-              <PWAInstallButton lang={lang} />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[11px] font-medium text-slate-500">{t.saas.secretLinkLabel}</div>
-                <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 truncate mt-0.5">
-                  {showSecrets ? buildOrgLink(organization.slug) : '••••••••••••••••••••••••••••'}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void copySecret('link', buildOrgLink(organization.slug))}
-                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline shrink-0 cursor-pointer"
-              >
-                {copiedField === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedField === 'link' ? t.saas.copied : t.saas.copyLink}
-              </button>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-[11px] font-medium text-slate-500">{t.saas.secretCodeLabel}</div>
-                <div className="text-xs font-mono-num text-slate-900 dark:text-slate-100 truncate mt-0.5">
-                  {showSecrets ? (organization.accessCode || organization.slug) : '••••-••••-••••-••••'}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void copySecret('code', organization.accessCode || organization.slug)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline shrink-0 cursor-pointer"
-              >
-                {copiedField === 'code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedField === 'code' ? t.saas.copied : t.saas.copyCode}
-              </button>
-            </div>
-          </div>
-
-          {/* Anonymous Voucher Redemption Form */}
-          <form onSubmit={handleRedeemVoucher} className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
-                {t.saas.voucherRedeemTitle}
-              </span>
-              <span className="text-[11px] text-slate-500">{t.saas.rotateConfirmHint}</span>
-            </div>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                value={voucherCode}
-                onChange={(e) => setVoucherCode(e.target.value.toUpperCase())}
-                placeholder={t.saas.voucherPlaceholder}
-                className={`${inputCls} font-mono-num text-xs sm:max-w-xs`}
-              />
-              <button type="submit" disabled={saving || !voucherCode.trim()} className={primaryBtnCls}>
-                {saving ? t.saving : t.saas.redeemBtn}
-              </button>
-            </div>
-            {voucherError && (
-              <p className="text-xs text-red-700 dark:text-red-400">{voucherError}</p>
             )}
-          </form>
+          </div>
         </div>
       )}
 
@@ -427,10 +360,152 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
         tabs={[
           { id: 'users', label: t.admin.tabUsers, count: bundle.users.length },
           { id: 'sites', label: t.admin.tabSites, count: bundle.sites.length },
+          {
+            id: 'subscription',
+            label:
+              lang === 'ar'
+                ? 'الاشتراك والرابط السري'
+                : lang === 'fr'
+                  ? 'Abonnement & accès'
+                  : 'Subscription & Access',
+          },
           { id: 'backup', label: t.admin.tabBackup, count: bundle.backups.length },
           { id: 'activity', label: t.admin.tabActivity, count: bundle.activityLog.length },
         ]}
       />
+
+      {tab === 'subscription' && organization && (
+        <div className="space-y-5">
+          {/* Plain-language Admin Guide */}
+          <div className="rounded-xl border border-teal-200 dark:border-teal-900 bg-teal-50/60 dark:bg-teal-950/30 p-4 space-y-2.5 text-xs leading-relaxed">
+            <div className="font-semibold text-teal-900 dark:text-teal-200 flex items-center gap-2">
+              <Lock className="w-4 h-4 shrink-0" />
+              {lang === 'ar'
+                ? 'هذه الصفحة مرئية لك وحدك كمدير للمؤسسة — لا يراها مسؤولو المواقع ولا إدارة المنصة'
+                : lang === 'fr'
+                  ? 'Cette page est visible uniquement par vous (administrateur de l’organisation)'
+                  : 'Visible only to you as Organization Admin — hidden from site managers and platform staff'}
+            </div>
+            <ul className="space-y-1 text-teal-900/90 dark:text-teal-300/90 list-disc list-inside">
+              <li>
+                {lang === 'ar'
+                  ? 'الرابط السري وكود الدخول: استعملهما فقط عند دعوة مسؤول موقع جديد للدخول إلى مساحة مؤسستك.'
+                  : lang === 'fr'
+                    ? 'Lien secret & code : à partager uniquement avec vos nouveaux responsables de site.'
+                    : 'Secret link & code: share them only when inviting a new site manager to your workspace.'}
+              </li>
+              <li>
+                {lang === 'ar'
+                  ? 'زر «تدوير الرابط»: اضغطه إذا غادر أحد الموظفين أو اشتبهت بتسرّب الرابط لإبطال القديم فوراً وإنشاء جديد.'
+                  : lang === 'fr'
+                    ? 'Bouton « Renouveler le lien » : à utiliser si un employé quitte l’organisation ou en cas de fuite.'
+                    : 'Rotate link button: use it if a staff member leaves or if the link is exposed.'}
+              </li>
+              <li>
+                {lang === 'ar'
+                  ? 'خانة مفتاح التجديد (KEY-XXXX): خانة إدخال فقط — عند انتهاء اشتراكك، الصق فيها المفتاح الذي تتسلمه بعد الدفع لتُمدّد المدة ويُجدّد رابطك تلقائياً.'
+                  : lang === 'fr'
+                    ? 'Champ clé de renouvellement (KEY-XXXX) : saisie uniquement — collez la clé reçue après paiement pour prolonger l’abonnement.'
+                    : 'Renewal key field (KEY-XXXX): input only — paste the key received after payment to extend your subscription and rotate your link.'}
+              </li>
+            </ul>
+          </div>
+
+          {/* Secret Link & Code Card */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
+            <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4">
+              <div className="space-y-1 min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {t.saas.secretCredentialsTitle}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  {t.saas.secretCredentialsWarning}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowSecrets((s) => !s)}
+                  className={secondaryBtnCls}
+                >
+                  {showSecrets ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  {showSecrets ? t.saas.hide : t.saas.reveal}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleRotateLink()}
+                  className={secondaryBtnCls}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  {t.saas.rotateLinkBtn}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-slate-500">{t.saas.secretLinkLabel}</div>
+                  <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 truncate mt-0.5">
+                    {showSecrets ? buildOrgLink(organization.slug) : '••••••••••••••••••••••••••••'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void copySecret('link', buildOrgLink(organization.slug))}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline shrink-0 cursor-pointer"
+                >
+                  {copiedField === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedField === 'link' ? t.saas.copied : t.saas.copyLink}
+                </button>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-slate-500">{t.saas.secretCodeLabel}</div>
+                  <div className="text-xs font-mono-num text-slate-900 dark:text-slate-100 truncate mt-0.5">
+                    {showSecrets ? (organization.accessCode || organization.slug) : '••••-••••-••••-••••'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void copySecret('code', organization.accessCode || organization.slug)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline shrink-0 cursor-pointer"
+                >
+                  {copiedField === 'code' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedField === 'code' ? t.saas.copied : t.saas.copyCode}
+                </button>
+              </div>
+            </div>
+
+            {/* Anonymous Voucher Redemption Form */}
+            <form onSubmit={handleRedeemVoucher} className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  {t.saas.voucherRedeemTitle}
+                </span>
+                <span className="text-[11px] text-slate-500">{t.saas.rotateConfirmHint}</span>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  value={voucherCode}
+                  onChange={(e) => setVoucherCode(e.target.value.toUpperCase())}
+                  placeholder={t.saas.voucherPlaceholder}
+                  className={`${inputCls} font-mono-num text-xs sm:max-w-xs`}
+                />
+                <button type="submit" disabled={saving || !voucherCode.trim()} className={primaryBtnCls}>
+                  {saving ? t.saving : t.saas.redeemBtn}
+                </button>
+              </div>
+              {voucherError && (
+                <p className="text-xs text-red-700 dark:text-red-400">{voucherError}</p>
+              )}
+            </form>
+          </div>
+        </div>
+      )}
 
       {tab === 'users' && (
         <div className="space-y-6">

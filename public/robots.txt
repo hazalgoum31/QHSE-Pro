@@ -5,4 +5,4 @@ Disallow: /owner/
 Disallow: /platform-owner
 Disallow: /platform-owner/
 
-Sitemap: https://ais-pre-job3233kyqaprl2jjlpfda-37596612263.europe-west1.run.app/sitemap.xml
+Sitemap: https://qhse-pro.ai.studio/sitemap.xml

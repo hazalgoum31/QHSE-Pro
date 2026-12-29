@@ -31,6 +31,8 @@ import {
   type Organization,
   type OrgDirectoryEntry,
   type OrgRequestStatus,
+  type PlatformPoll,
+  type PlatformPollResponse,
   type PlatformUpdate,
   type QhseDataBundle,
   type QualityPdca,
@@ -182,12 +184,16 @@ export async function loadPlatformData(): Promise<{
   metrics: TenantMetric[];
   vouchers: SubscriptionVoucher[];
   updates: PlatformUpdate[];
+  polls: PlatformPoll[];
+  pollResponses: PlatformPollResponse[];
 }> {
   try {
-    const [metricSnap, voucherSnap, updateSnap] = await Promise.all([
+    const [metricSnap, voucherSnap, updateSnap, pollSnap, responseSnap] = await Promise.all([
       getDocs(query(collection(db, 'tenantMetrics'), limit(MAX_LIST))),
       getDocs(query(collection(db, 'subscriptionVouchers'), limit(MAX_LIST))),
       getDocs(query(collection(db, 'platformUpdates'), limit(MAX_LIST))),
+      getDocs(query(collection(db, 'platformPolls'), limit(50))),
+      getDocs(query(collection(db, 'platformPollResponses'), limit(MAX_LIST))),
     ]);
     const metrics = metricSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TenantMetric, 'id'>) }));
     const vouchers = voucherSnap.docs
@@ -196,7 +202,14 @@ export async function loadPlatformData(): Promise<{
     const updates = updateSnap.docs
       .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformUpdate, 'id'>) }))
       .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || '') || b.id.localeCompare(a.id));
-    return { metrics, vouchers, updates };
+    const polls = pollSnap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformPoll, 'id'>) }))
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || '') || b.id.localeCompare(a.id));
+    const pollResponses = responseSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<PlatformPollResponse, 'id'>),
+    }));
+    return { metrics, vouchers, updates, polls, pollResponses };
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'tenantMetrics');
   }
@@ -284,6 +297,96 @@ export async function deletePlatformUpdate(id: string): Promise<void> {
     await deleteDoc(doc(db, 'platformUpdates', id));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `platformUpdates/${id}`);
+  }
+}
+
+export async function loadActivePlatformPolls(): Promise<PlatformPoll[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'platformPolls'), limit(30)));
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<PlatformPoll, 'id'>) }))
+      .filter((p) => p.active)
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || '') || b.id.localeCompare(a.id));
+  } catch {
+    return [];
+  }
+}
+
+export async function publishPlatformPoll(input: {
+  question: string;
+  options: string[];
+  allowRating: boolean;
+  allowComment: boolean;
+}): Promise<string> {
+  const uid = requireUid();
+  const id = generateDocId('poll');
+  const cleanOptions = input.options
+    .map((o) => o.trim().slice(0, 80))
+    .filter((o) => o.length > 0)
+    .slice(0, 6);
+  if (cleanOptions.length < 2) {
+    throw new Error('At least 2 options are required.');
+  }
+  try {
+    await setDoc(doc(db, 'platformPolls', id), {
+      question: input.question.trim().slice(0, 220),
+      options: cleanOptions,
+      allowRating: Boolean(input.allowRating),
+      allowComment: Boolean(input.allowComment),
+      active: true,
+      publishedAt: todayIso(),
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `platformPolls/${id}`);
+  }
+}
+
+export async function togglePlatformPollActive(poll: PlatformPoll, active: boolean): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'platformPolls', poll.id), { active });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `platformPolls/${poll.id}`);
+  }
+}
+
+export async function deletePlatformPoll(id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'platformPolls', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `platformPolls/${id}`);
+  }
+}
+
+/**
+ * Submit a strictly anonymous poll response.
+ * Stores ZERO user uid, email, orgId, orgName, or slug.
+ */
+export async function submitAnonymousPollResponse(input: {
+  pollId: string;
+  optionIndex: number;
+  rating?: number;
+  comment?: string;
+}): Promise<void> {
+  const id = generateDocId('vote');
+  const payload: Record<string, unknown> = {
+    pollId: input.pollId,
+    optionIndex: Math.round(input.optionIndex),
+    createdAt: serverTimestamp(),
+  };
+  if (typeof input.rating === 'number' && input.rating >= 1 && input.rating <= 5) {
+    payload.rating = Math.round(input.rating);
+  }
+  const cleanComment = (input.comment || '').trim().slice(0, 400);
+  if (cleanComment.length > 0) {
+    payload.comment = cleanComment;
+  }
+  try {
+    await setDoc(doc(db, 'platformPollResponses', id), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `platformPollResponses/${id}`);
   }
 }
 
@@ -627,7 +730,7 @@ export async function ensureUserProfile(targetOrgId?: string | null): Promise<{
     email: email.slice(0, 160),
     displayName: (user.displayName || email.split('@')[0] || 'User').slice(0, 120),
     jobTitle: isPlatformOwner
-      ? 'Platform Owner'
+      ? 'Central Administration'
       : role === 'admin'
         ? 'QHSE Organization Admin'
         : 'Site Manager',

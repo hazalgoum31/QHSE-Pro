@@ -336,7 +336,7 @@ export function RiskManagement({ orgId, bundle, siteId, lang, role, profile, onR
                         key={`${s}-${p}`}
                         type="button"
                         onClick={() => setSelectedCell(isSelected ? null : { s, p })}
-                        className={`h-11 rounded-lg flex items-center justify-between px-2.5 transition-all cursor-pointer ${getMatrixCellBg(score, isSelected)}`}
+                        className={`h-11 rounded-lg flex items-center justify-between px-2.5 transition-colors cursor-pointer ${getMatrixCellBg(score, isSelected)}`}
                       >
                         <span className="font-mono-num text-xs font-medium opacity-75">{score}</span>
                         <span className="font-mono-num text-sm font-semibold">{count > 0 ? count : ''}</span>

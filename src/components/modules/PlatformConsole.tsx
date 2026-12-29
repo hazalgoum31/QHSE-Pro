@@ -1,18 +1,23 @@
 import { useMemo, useState } from 'react';
 import { Doughnut } from 'react-chartjs-2';
-import { Check, Copy, KeyRound, Lock, Megaphone, Plus, Trash2 } from 'lucide-react';
+import { Check, Copy, Download, KeyRound, Lock, Megaphone, MessageSquareHeart, Plus, Star, Trash2 } from 'lucide-react';
 import { getChartColors } from '../../lib/chartSetup';
 import {
   createSubscriptionVouchers,
+  deletePlatformPoll,
   deletePlatformUpdate,
   deleteVoucher,
+  publishPlatformPoll,
   publishPlatformUpdate,
+  togglePlatformPollActive,
 } from '../../lib/firestoreService';
 import { getTranslations } from '../../lib/i18n';
 import { getDaysUntilExpiry } from '../../lib/rbac';
 import { todayIso } from '../../lib/riskUtils';
 import type {
   Lang,
+  PlatformPoll,
+  PlatformPollResponse,
   PlatformUpdate,
   SubscriptionPlan,
   SubscriptionVoucher,
@@ -34,15 +39,17 @@ interface Props {
   metrics: TenantMetric[];
   vouchers: SubscriptionVoucher[];
   updates: PlatformUpdate[];
+  polls: PlatformPoll[];
+  pollResponses: PlatformPollResponse[];
   lang: Lang;
   dark: boolean;
   onRefresh: () => Promise<void>;
 }
 
-export function PlatformConsole({ metrics, vouchers, updates, lang, dark, onRefresh }: Props) {
+export function PlatformConsole({ metrics, vouchers, updates, polls, pollResponses, lang, dark, onRefresh }: Props) {
   const t = getTranslations(lang);
   const colors = getChartColors(dark);
-  const [tab, setTab] = useState<'overview' | 'vouchers' | 'updates'>('overview');
+  const [tab, setTab] = useState<'overview' | 'vouchers' | 'updates' | 'polls' | 'assets'>('overview');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -61,6 +68,13 @@ export function PlatformConsole({ metrics, vouchers, updates, lang, dark, onRefr
     category: 'feature' as UpdateCategory,
     title: '',
     summary: '',
+  });
+
+  const [pollForm, setPollForm] = useState({
+    question: '',
+    options: ['', ''],
+    allowRating: true,
+    allowComment: true,
   });
 
   const stats = useMemo(() => {
@@ -189,6 +203,71 @@ export function PlatformConsole({ metrics, vouchers, updates, lang, dark, onRefr
     }
   };
 
+  const handlePublishPoll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const validOpts = pollForm.options.map((o) => o.trim()).filter(Boolean);
+    if (!pollForm.question.trim() || validOpts.length < 2) {
+      setError(
+        lang === 'ar'
+          ? 'أدخل سؤال الاستطلاع وخيارين على الأقل.'
+          : lang === 'fr'
+            ? 'Saisissez une question et au moins 2 choix.'
+            : 'Enter a poll question and at least 2 options.'
+      );
+      return;
+    }
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      await publishPlatformPoll({
+        question: pollForm.question,
+        options: validOpts,
+        allowRating: pollForm.allowRating,
+        allowComment: pollForm.allowComment,
+      });
+      setPollForm({ question: '', options: ['', ''], allowRating: true, allowComment: true });
+      setNotice(
+        lang === 'ar'
+          ? 'تم نشر سبر الآراء المجهول لجميع المشتركين.'
+          : lang === 'fr'
+            ? 'Sondage anonyme publié à tous les abonnés.'
+            : 'Anonymous poll broadcast to all subscribers.'
+      );
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTogglePoll = async (poll: PlatformPoll) => {
+    setSaving(true);
+    setError('');
+    try {
+      await togglePlatformPollActive(poll, !poll.active);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeletePoll = async (id: string) => {
+    setSaving(true);
+    setError('');
+    try {
+      await deletePlatformPoll(id);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const planLabel = (plan: SubscriptionPlan) =>
     plan === 'trial' ? t.saas.planTrial : plan === 'annual' ? t.saas.planAnnual : t.saas.planEnterprise;
 
@@ -206,7 +285,7 @@ export function PlatformConsole({ metrics, vouchers, updates, lang, dark, onRefr
     datasets: [
       {
         data: [stats.annualActive, stats.trialActive, stats.expiredOrSuspended],
-        backgroundColor: ['#0f766e', '#0284c7', '#d97706'],
+        backgroundColor: ['#0f766e', '#64748b', '#cbd5e1'],
         borderWidth: 0,
       },
     ],
@@ -267,6 +346,16 @@ export function PlatformConsole({ metrics, vouchers, updates, lang, dark, onRefr
           { id: 'overview', label: t.saas.tabOverview, count: stats.total },
           { id: 'vouchers', label: t.saas.tabVouchers, count: stats.availableVouchers },
           { id: 'updates', label: t.saas.tabUpdates, count: updates.length },
+          {
+            id: 'polls',
+            label: lang === 'ar' ? 'سبر الآراء' : lang === 'fr' ? 'Sondages' : 'Opinion Polls',
+            count: polls.filter((p) => p.active).length,
+          },
+          {
+            id: 'assets',
+            label: lang === 'ar' ? 'الأيقونات والوسائط' : lang === 'fr' ? 'Icônes & médias' : 'Brand Assets',
+            count: 6,
+          },
         ]}
       />
 
@@ -571,6 +660,380 @@ export function PlatformConsole({ metrics, vouchers, updates, lang, dark, onRefr
               ))}
             </div>
           )}
+        </div>
+      )}
+      {tab === 'polls' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handlePublishPoll}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+          >
+            <div className="space-y-1">
+              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <MessageSquareHeart className="w-4 h-4 text-teal-700 dark:text-teal-400" />
+                {lang === 'ar'
+                  ? 'إنشاء سبر آراء مجهول الهوية'
+                  : lang === 'fr'
+                    ? 'Créer un sondage anonyme'
+                    : 'Create Anonymous Opinion Poll'}
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                {lang === 'ar'
+                  ? 'يظهر الاستطلاع لجميع المشتركين داخل المنصة، وتُحفظ الإجابات بشكل مجهول تماماً بدون اسم المؤسسة أو البريد الإلكتروني أو الرابط.'
+                  : lang === 'fr'
+                    ? 'Diffusé à tous les abonnés : les réponses sont totalement anonymes (aucun nom d’organisation, e-mail ni lien).'
+                    : 'Broadcast to all subscribers: responses contain zero organization name, email, or link.'}
+              </p>
+            </div>
+
+            <Field
+              label={lang === 'ar' ? 'سؤال الاستطلاع' : lang === 'fr' ? 'Question du sondage' : 'Poll Question'}
+              required
+            >
+              <input
+                type="text"
+                maxLength={220}
+                value={pollForm.question}
+                onChange={(e) => setPollForm({ ...pollForm, question: e.target.value })}
+                placeholder={
+                  lang === 'ar'
+                    ? 'مثال: ما رأيك في سهولة استخدام منصة QHSE Pro؟'
+                    : lang === 'fr'
+                      ? 'Ex : Que pensez-vous de la facilité d’utilisation de QHSE Pro ?'
+                      : 'e.g. How satisfied are you with QHSE Pro?'
+                }
+                className={inputCls}
+                required
+              />
+            </Field>
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                {lang === 'ar' ? 'خيارات الإجابة (2 إلى 6)' : lang === 'fr' ? 'Choix de réponse (2 à 6)' : 'Answer Options (2–6)'}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {pollForm.options.map((opt, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={opt}
+                      onChange={(e) => {
+                        const next = [...pollForm.options];
+                        next[idx] = e.target.value;
+                        setPollForm({ ...pollForm, options: next });
+                      }}
+                      placeholder={`${lang === 'ar' ? 'خيار' : lang === 'fr' ? 'Option' : 'Option'} ${idx + 1}`}
+                      className={inputCls}
+                      required={idx < 2}
+                    />
+                    {pollForm.options.length > 2 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPollForm({
+                            ...pollForm,
+                            options: pollForm.options.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="p-2 rounded-lg text-slate-400 hover:text-red-600 cursor-pointer"
+                        aria-label={t.delete}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+              {pollForm.options.length < 6 && (
+                <button
+                  type="button"
+                  onClick={() => setPollForm({ ...pollForm, options: [...pollForm.options, ''] })}
+                  className={`${secondaryBtnCls} px-3 py-1.5 text-xs`}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {lang === 'ar' ? 'إضافة خيار' : lang === 'fr' ? 'Ajouter une option' : 'Add option'}
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-5 pt-1 text-xs text-slate-700 dark:text-slate-300">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pollForm.allowRating}
+                  onChange={(e) => setPollForm({ ...pollForm, allowRating: e.target.checked })}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                {lang === 'ar' ? 'تفعيل تقييم النجوم (1–5)' : lang === 'fr' ? 'Activer la note (1–5 étoiles)' : 'Enable 1–5 star rating'}
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={pollForm.allowComment}
+                  onChange={(e) => setPollForm({ ...pollForm, allowComment: e.target.checked })}
+                  className="rounded border-slate-300 text-teal-700"
+                />
+                {lang === 'ar' ? 'السماح بملاحظة مجهولة اختيارية' : lang === 'fr' ? 'Autoriser un commentaire anonyme' : 'Allow optional anonymous note'}
+              </label>
+            </div>
+
+            <div className="flex justify-end">
+              <button type="submit" disabled={saving} className={primaryBtnCls}>
+                <Plus className="w-4 h-4" />
+                {saving
+                  ? t.saving
+                  : lang === 'ar'
+                    ? 'نشر الاستطلاع للمشتركين'
+                    : lang === 'fr'
+                      ? 'Publier le sondage'
+                      : 'Publish Poll to Subscribers'}
+              </button>
+            </div>
+          </form>
+
+          {polls.length === 0 ? (
+            <EmptyState
+              title={
+                lang === 'ar'
+                  ? 'لا توجد استطلاعات رأي حالياً'
+                  : lang === 'fr'
+                    ? 'Aucun sondage pour le moment'
+                    : 'No opinion polls yet'
+              }
+            />
+          ) : (
+            <div className="space-y-4">
+              {polls.map((poll) => {
+                const votes = pollResponses.filter((r) => r.pollId === poll.id);
+                const total = votes.length;
+                const rated = votes.filter((r) => typeof r.rating === 'number');
+                const avgRating = rated.length
+                  ? (rated.reduce((sum, r) => sum + (r.rating || 0), 0) / rated.length).toFixed(1)
+                  : null;
+                const comments = votes.map((r) => (r.comment || '').trim()).filter(Boolean);
+
+                return (
+                  <div
+                    key={poll.id}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span
+                            className={`font-semibold ${
+                              poll.active
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            {poll.active
+                              ? lang === 'ar'
+                                ? 'نشط (يظهر للمشتركين)'
+                                : lang === 'fr'
+                                  ? 'Actif'
+                                  : 'Active'
+                              : lang === 'ar'
+                                ? 'مغلق'
+                                : lang === 'fr'
+                                  ? 'Fermé'
+                                  : 'Closed'}
+                          </span>
+                          <span className="text-slate-300 dark:text-slate-700">·</span>
+                          <span className="font-mono-num text-slate-500">{poll.publishedAt}</span>
+                          <span className="text-slate-300 dark:text-slate-700">·</span>
+                          <span className="font-mono-num text-slate-600 dark:text-slate-400">
+                            {total} {lang === 'ar' ? 'تصويت مجهول' : lang === 'fr' ? 'votes anonymes' : 'anonymous votes'}
+                          </span>
+                          {avgRating && (
+                            <>
+                              <span className="text-slate-300 dark:text-slate-700">·</span>
+                              <span className="inline-flex items-center gap-1 font-mono-num text-amber-600 dark:text-amber-400 font-semibold">
+                                <Star className="w-3.5 h-3.5 fill-current" />
+                                {avgRating}/5
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {poll.question}
+                        </h4>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleTogglePoll(poll)}
+                          className={`${secondaryBtnCls} px-3 py-1.5 text-xs`}
+                        >
+                          {poll.active
+                            ? lang === 'ar'
+                              ? 'إيقاف'
+                              : lang === 'fr'
+                                ? 'Fermer'
+                                : 'Close'
+                            : lang === 'ar'
+                              ? 'إعادة فتح'
+                              : lang === 'fr'
+                                ? 'Rouvrir'
+                                : 'Reopen'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleDeletePoll(poll.id)}
+                          className={`${secondaryBtnCls} px-2.5 py-1.5 text-red-600 hover:text-red-700`}
+                          aria-label={t.delete}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {poll.options.map((opt, idx) => {
+                        const count = votes.filter((v) => v.optionIndex === idx).length;
+                        const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+                        return (
+                          <div key={idx} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs gap-2">
+                              <span className="text-slate-700 dark:text-slate-300">{opt}</span>
+                              <span className="font-mono-num text-slate-500 shrink-0">
+                                {count} ({pct}%)
+                              </span>
+                            </div>
+                            <div className="h-2 rounded-sm bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full bg-teal-700 dark:bg-teal-500"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {comments.length > 0 && (
+                      <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                        <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                          {lang === 'ar'
+                            ? `ملاحظات مجهولة (${comments.length})`
+                            : lang === 'fr'
+                              ? `Commentaires anonymes (${comments.length})`
+                              : `Anonymous notes (${comments.length})`}
+                        </div>
+                        <ul className="space-y-1.5 max-h-48 overflow-y-auto">
+                          {comments.map((c, i) => (
+                            <li
+                              key={i}
+                              className="text-xs text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 rounded-lg px-3 py-2 leading-relaxed"
+                            >
+                              {c}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+      {tab === 'assets' && (
+        <div className="space-y-4">
+          <div className="px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-400">
+            {lang === 'ar'
+              ? 'حمّل أيقونات التطبيق وصورة الغلاف بدقة عالية لاستخدامها في Google Play وواتساب وفيسبوك وتيكتوك ويوتيوب.'
+              : lang === 'fr'
+                ? 'Téléchargez les icônes et la bannière haute résolution pour Google Play, WhatsApp, Facebook, TikTok et YouTube.'
+                : 'Download high-resolution app icons and the share banner for Google Play, WhatsApp, Facebook, TikTok, and YouTube.'}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {[
+              {
+                src: '/pwa-512x512.png',
+                filename: 'qhse-pro-icon-512.png',
+                title: lang === 'ar' ? 'أيقونة التطبيق الرسمية' : lang === 'fr' ? 'Icône officielle' : 'Official App Icon',
+                meta: '512 × 512 · PNG',
+                use: lang === 'ar' ? 'Google Play والشبكات الاجتماعية' : lang === 'fr' ? 'Google Play & réseaux sociaux' : 'Google Play & social profiles',
+                wide: false,
+              },
+              {
+                src: '/pwa-maskable-512x512.png',
+                filename: 'qhse-pro-icon-maskable-512.png',
+                title: lang === 'ar' ? 'أيقونة قابلة للاقتصاص (Maskable)' : lang === 'fr' ? 'Icône adaptable (Maskable)' : 'Maskable App Icon',
+                meta: '512 × 512 · PNG',
+                use: lang === 'ar' ? 'الأيقونات الدائرية والمربعة على أندرويد' : lang === 'fr' ? 'Icônes rondes / adaptatives Android' : 'Android adaptive shapes',
+                wide: false,
+              },
+              {
+                src: '/icon.svg',
+                filename: 'qhse-pro-logo.svg',
+                title: lang === 'ar' ? 'الشعار المتجه (فيكتور)' : lang === 'fr' ? 'Logo vectoriel' : 'Vector Logo',
+                meta: 'SVG · Scalable',
+                use: lang === 'ar' ? 'الطباعة والتصميم بأي حجم' : lang === 'fr' ? 'Impression & design haute qualité' : 'Print & any resolution',
+                wide: false,
+              },
+              {
+                src: '/pwa-192x192.png',
+                filename: 'qhse-pro-icon-192.png',
+                title: lang === 'ar' ? 'أيقونة متصفح وأندرويد' : lang === 'fr' ? 'Icône navigateur / Android' : 'Web & Android Icon',
+                meta: '192 × 192 · PNG',
+                use: lang === 'ar' ? 'أيقونة مصغرة للويب' : lang === 'fr' ? 'Icône web compacte' : 'Compact web icon',
+                wide: false,
+              },
+              {
+                src: '/apple-touch-icon.png',
+                filename: 'qhse-pro-apple-touch-icon.png',
+                title: lang === 'ar' ? 'أيقونة آيفون (iOS)' : lang === 'fr' ? 'Icône iPhone (iOS)' : 'Apple Touch Icon',
+                meta: '180 × 180 · PNG',
+                use: lang === 'ar' ? 'شاشة iPhone الرئيسية' : lang === 'fr' ? 'Écran d’accueil iPhone' : 'iPhone home screen',
+                wide: false,
+              },
+              {
+                src: '/og-image.jpg',
+                filename: 'qhse-pro-banner.jpg',
+                title: lang === 'ar' ? 'صورة الغلاف وبطاقة المشاركة' : lang === 'fr' ? 'Bannière & carte de partage' : 'Share Banner & Cover',
+                meta: '1376 × 768 · JPG',
+                use: lang === 'ar' ? 'واتساب وفيسبوك ولينكدإن ويوتيوب' : lang === 'fr' ? 'WhatsApp, Facebook, LinkedIn, YouTube' : 'WhatsApp, Facebook, LinkedIn, YouTube',
+                wide: true,
+              },
+            ].map((asset) => (
+              <div
+                key={asset.src}
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col gap-3"
+              >
+                <div className="h-36 rounded-lg bg-slate-100 dark:bg-slate-800/70 flex items-center justify-center overflow-hidden p-3">
+                  <img
+                    src={asset.src}
+                    alt={asset.title}
+                    className={
+                      asset.wide
+                        ? 'w-full h-full object-cover rounded-md'
+                        : 'w-24 h-24 object-contain'
+                    }
+                  />
+                </div>
+                <div className="space-y-0.5 flex-1">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{asset.title}</div>
+                  <div className="text-[11px] font-mono-num text-teal-700 dark:text-teal-400">{asset.meta}</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">{asset.use}</div>
+                </div>
+                <a
+                  href={asset.src}
+                  download={asset.filename}
+                  className={`${primaryBtnCls} justify-center w-full`}
+                >
+                  <Download className="w-4 h-4" />
+                  {lang === 'ar' ? 'تحميل الصورة' : lang === 'fr' ? 'Télécharger' : 'Download'}
+                </a>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </div>

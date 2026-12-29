@@ -16,11 +16,13 @@ import {
   Lock,
   LogOut,
   Menu,
+  MessageSquareHeart,
   Moon,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Siren,
+  Star,
   Sun,
   TrendingUp,
   Users,
@@ -32,12 +34,14 @@ import {
   createSelfServiceOrganization,
   ensureUserProfile,
   getOrgDirectoryEntry,
+  loadActivePlatformPolls,
   loadPlatformData,
   loadPlatformUpdates,
   loadQhseBundle,
   normalizeSlug,
   redeemSubscriptionVoucher,
   seedSampleOperationalData,
+  submitAnonymousPollResponse,
 } from './lib/firestoreService';
 import { getTranslations } from './lib/i18n';
 import { canAccessModule, getDaysUntilExpiry, isExpiringSoon, isSubscriptionActive } from './lib/rbac';
@@ -46,6 +50,8 @@ import type {
   ModuleId,
   Organization,
   OrgDirectoryEntry,
+  PlatformPoll,
+  PlatformPollResponse,
   PlatformUpdate,
   QhseDataBundle,
   SubscriptionVoucher,
@@ -146,11 +152,31 @@ function getInitialOrgSlugFromUrl(): string {
   return normalizeSlug(params.get('org') || '');
 }
 
-export default function App() {
-  const [lang, setLang] = useState<Lang>(() => {
+function detectInitialLang(): Lang {
+  if (typeof window === 'undefined') return 'en';
+  try {
     const saved = localStorage.getItem('qhse_lang');
-    return saved === 'fr' || saved === 'en' || saved === 'ar' ? saved : 'ar';
-  });
+    if (saved === 'ar' || saved === 'fr' || saved === 'en') return saved;
+  } catch {
+    // ignore storage access issues
+  }
+  const candidates =
+    Array.isArray(window.navigator.languages) && window.navigator.languages.length > 0
+      ? window.navigator.languages
+      : window.navigator.language
+        ? [window.navigator.language]
+        : [];
+  for (const tag of candidates) {
+    const lower = (tag || '').toLowerCase();
+    if (lower.startsWith('ar')) return 'ar';
+    if (lower.startsWith('fr')) return 'fr';
+    if (lower.startsWith('en')) return 'en';
+  }
+  return 'en';
+}
+
+export default function App() {
+  const [lang, setLang] = useState<Lang>(() => detectInitialLang());
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('qhse_theme');
     return saved === 'dark' ? 'dark' : 'light';
@@ -191,8 +217,10 @@ export default function App() {
   } | null>(null);
   const [credsCopied, setCredsCopied] = useState<'link' | 'code' | ''>('');
 
-  // Platform Updates broadcast feed modal
+  // Platform Updates & Anonymous Opinion Polls broadcast feed modal
   const [platformUpdates, setPlatformUpdates] = useState<PlatformUpdate[]>([]);
+  const [platformPolls, setPlatformPolls] = useState<PlatformPoll[]>([]);
+  const [platformPollResponses, setPlatformPollResponses] = useState<PlatformPollResponse[]>([]);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [lastSeenUpdateId, setLastSeenUpdateId] = useState<string>(() => {
     try {
@@ -201,6 +229,20 @@ export default function App() {
       return '';
     }
   });
+  const [votedPollIds, setVotedPollIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('qhse_voted_polls');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [pollDrafts, setPollDrafts] = useState<
+    Record<string, { optionIndex: number; rating: number; comment: string }>
+  >({});
+  const [pollSubmittingId, setPollSubmittingId] = useState('');
+  const [pollNotice, setPollNotice] = useState('');
 
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
@@ -232,7 +274,6 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
-    localStorage.setItem('qhse_lang', lang);
 
     const seoByLang: Record<Lang, { title: string; description: string; locale: string }> = {
       ar: {
@@ -329,6 +370,8 @@ export default function App() {
       setPlatformMetrics(data.metrics);
       setPlatformVouchers(data.vouchers);
       setPlatformUpdates(data.updates);
+      setPlatformPolls(data.polls);
+      setPlatformPollResponses(data.pollResponses);
     } catch (err) {
       setDataError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -377,6 +420,8 @@ export default function App() {
         setPlatformMetrics([]);
         setPlatformVouchers([]);
         setPlatformUpdates([]);
+        setPlatformPolls([]);
+        setPlatformPollResponses([]);
         setBundle(EMPTY_BUNDLE);
         setAuthReady(true);
         return;
@@ -407,6 +452,7 @@ export default function App() {
           await refreshPlatform();
         } else if (!isOwnerRoute) {
           void loadPlatformUpdates().then(setPlatformUpdates);
+          void loadActivePlatformPolls().then(setPlatformPolls);
           if (res.organization) {
             setActiveOrg(res.organization);
             if (!res.isAdmin && res.profile.status === 'active') {
@@ -563,12 +609,49 @@ export default function App() {
     }
   };
 
+  const handleVotePoll = async (poll: PlatformPoll) => {
+    const draft = pollDrafts[poll.id];
+    if (!draft || typeof draft.optionIndex !== 'number') return;
+    setPollSubmittingId(poll.id);
+    setPollNotice('');
+    try {
+      await submitAnonymousPollResponse({
+        pollId: poll.id,
+        optionIndex: draft.optionIndex,
+        rating: poll.allowRating && draft.rating > 0 ? draft.rating : undefined,
+        comment: poll.allowComment ? draft.comment : undefined,
+      });
+      const next = Array.from(new Set([...votedPollIds, poll.id]));
+      setVotedPollIds(next);
+      try {
+        localStorage.setItem('qhse_voted_polls', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      setPollNotice(
+        lang === 'ar'
+          ? 'تم إرسال رأيك بشكل مجهول تماماً. شكراً لمساهمتك!'
+          : lang === 'fr'
+            ? 'Merci ! Votre avis a été envoyé de façon totalement anonyme.'
+            : 'Thank you! Your response was submitted completely anonymously.'
+      );
+    } catch (err) {
+      setPollNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPollSubmittingId('');
+    }
+  };
+
+  const unvotedPollsCount = platformPolls.filter(
+    (p) => p.active && !votedPollIds.includes(p.id)
+  ).length;
+
   const unreadUpdatesCount =
-    platformUpdates.length > 0 && platformUpdates[0].id !== lastSeenUpdateId
+    (platformUpdates.length > 0 && platformUpdates[0].id !== lastSeenUpdateId
       ? platformUpdates.findIndex((u) => u.id === lastSeenUpdateId) === -1
         ? platformUpdates.length
         : platformUpdates.findIndex((u) => u.id === lastSeenUpdateId)
-      : 0;
+      : 0) + unvotedPollsCount;
 
   const handleSignIn = async () => {
     setAuthError('');
@@ -594,20 +677,29 @@ export default function App() {
     }
   };
 
+  const handleSelectLang = (code: Lang) => {
+    setLang(code);
+    try {
+      localStorage.setItem('qhse_lang', code);
+    } catch {
+      // ignore storage access issues
+    }
+  };
+
   const LangSwitcher = () => (
     <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700">
       {(['ar', 'fr', 'en'] as Lang[]).map((code) => (
         <button
           key={code}
           type="button"
-          onClick={() => setLang(code)}
-          className={`px-2 py-1 text-[11px] font-semibold uppercase rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+          onClick={() => handleSelectLang(code)}
+          className={`px-2 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
             lang === code
-              ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-50 shadow-sm'
+              ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-400 border border-slate-200 dark:border-slate-700'
               : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
           }`}
         >
-          {code}
+          {code.toUpperCase()}
         </button>
       ))}
     </div>
@@ -650,9 +742,9 @@ export default function App() {
         </header>
 
         <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 space-y-6">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-6">
             <div className="space-y-2">
-              <div className="w-10 h-10 rounded-xl bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-900 flex items-center justify-center text-teal-700 dark:text-teal-400">
+              <div className="w-10 h-10 rounded-lg bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-900 flex items-center justify-center text-teal-700 dark:text-teal-400">
                 <Lock className="w-5 h-5" />
               </div>
               <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
@@ -673,7 +765,7 @@ export default function App() {
               {t.signInWithGoogle}
             </button>
 
-            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 leading-relaxed">
+            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 leading-relaxed">
               {t.saas.confidentialOwnerNote}
             </div>
           </div>
@@ -709,25 +801,19 @@ export default function App() {
         </div>
 
         <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
-          <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
-            <div className="lg:col-span-3 p-8 sm:p-12 flex flex-col justify-between gap-8">
+          <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="lg:col-span-3 p-6 flex flex-col justify-between gap-6">
               <div>
-                <div className="text-xs font-medium text-teal-700 dark:text-teal-400">
-                  {orgEntry ? `${t.saas.dedicatedLink} · /?org=${orgEntry.slug}` : t.saas.annualPlanBadge}
-                </div>
-                <h1 className="mt-2 text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-50 text-balance">
+                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50 text-balance leading-snug">
                   {orgEntry ? orgEntry.name : t.authTitle}
                 </h1>
-                <p className="mt-2 text-sm font-medium text-slate-700 dark:text-slate-300">
-                  {t.appSubtitle}
-                </p>
                 <p className="mt-4 text-sm text-slate-600 dark:text-slate-400 leading-relaxed max-w-lg">
                   {t.authDescription}
                 </p>
               </div>
 
               <div className="space-y-4 pt-6 border-t border-slate-200 dark:border-slate-800">
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-2.5 text-xs text-slate-600 dark:text-slate-400">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-2 text-xs text-slate-600 dark:text-slate-400">
                   <div>01 · {t.nav.risks}</div>
                   <div>02 · {t.nav.fire_safety}</div>
                   <div>03 · {t.nav.incidents}</div>
@@ -735,75 +821,160 @@ export default function App() {
                   <div>05 · {t.nav.audits}</div>
                   <div>06 · {t.nav.environment}</div>
                 </div>
-                <div className="flex flex-wrap items-center gap-3 pt-2">
-                  <div className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-400">
-                    <Lock className="w-3.5 h-3.5" />
+                <div className="flex flex-wrap items-center gap-4 pt-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                    <Lock className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
                     {t.saas.confidentialBadge}
-                  </div>
+                  </span>
                   <PWAInstallButton lang={lang} variant="ghost" />
                 </div>
               </div>
             </div>
 
-            <div className="lg:col-span-2 p-8 sm:p-10 bg-slate-50 dark:bg-slate-950/60 border-t lg:border-t-0 lg:border-s border-slate-200 dark:border-slate-800 flex flex-col justify-center gap-5">
-              <div className="space-y-1.5">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  {orgEntry ? orgEntry.name : t.signInWithGoogle}
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  {t.authVerifyHint}
-                </p>
-              </div>
-
-              {orgLookupError && (
-                <div className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-                  <span>{orgLookupError}</span>
-                  <button type="button" onClick={handleClearOrgLink} className="underline shrink-0 cursor-pointer">
-                    {t.close}
-                  </button>
-                </div>
-              )}
-
-              {authError && (
-                <p className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
-                  {authError}
-                </p>
-              )}
-
-              <button type="button" onClick={handleSignIn} className={`${primaryBtnCls} w-full py-2.5`}>
-                {t.signInWithGoogle}
-              </button>
-
+            <div className="lg:col-span-2 p-6 bg-slate-50 dark:bg-slate-950 border-t lg:border-t-0 lg:border-s border-slate-200 dark:border-slate-800 flex flex-col justify-center gap-4">
               {orgEntry ? (
-                <button
-                  type="button"
-                  onClick={handleClearOrgLink}
-                  className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline text-start cursor-pointer"
-                >
-                  {t.saas.enterOrgCode}
-                </button>
-              ) : (
-                <form onSubmit={handleOpenOrgByCode} className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-                    {t.saas.enterOrgCode}
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      value={orgCodeInput}
-                      onChange={(e) => setOrgCodeInput(e.target.value)}
-                      placeholder={t.saas.orgCodePlaceholder}
-                      className={`${inputCls} font-mono-num text-xs`}
-                    />
-                    <button type="submit" className={secondaryBtnCls}>
-                      {t.saas.openOrgLink}
-                    </button>
+                <>
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      {orgEntry.name}
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {lang === 'ar'
+                        ? 'سجّل الدخول بحساب Google المرتبط بدعوة مؤسستك للوصول إلى مساحتك الخاصة.'
+                        : lang === 'fr'
+                          ? 'Connectez-vous avec le compte Google associé à l’invitation de votre organisation.'
+                          : 'Sign in with the Google account linked to your organization invitation.'}
+                    </p>
                   </div>
-                </form>
-              )}
 
-              <div className="text-[11px] text-slate-400 font-mono-num">
-                AR · FR · EN · RTL / LTR · PWA
-              </div>
+                  {orgLookupError && (
+                    <div className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                      <span>{orgLookupError}</span>
+                      <button type="button" onClick={handleClearOrgLink} className="underline shrink-0 cursor-pointer">
+                        {t.close}
+                      </button>
+                    </div>
+                  )}
+
+                  {authError && (
+                    <p className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                      {authError}
+                    </p>
+                  )}
+
+                  <button type="button" onClick={handleSignIn} className={`${primaryBtnCls} w-full py-2.5`}>
+                    {t.signInWithGoogle}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleClearOrgLink}
+                    className="text-xs text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline text-start cursor-pointer"
+                  >
+                    {t.saas.enterOrgCode}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                      {lang === 'ar'
+                        ? 'ابدأ تجربتك المجانية لمدة 120 يوماً'
+                        : lang === 'fr'
+                          ? 'Démarrez votre essai gratuit de 120 jours'
+                          : 'Start your 120-day free trial'}
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {lang === 'ar'
+                        ? 'أنشئ مساحة معزولة وسرية لمؤسستك في ثوانٍ باستخدام حساب Google — بدون كلمة سر أو بطاقة بنكية.'
+                        : lang === 'fr'
+                          ? 'Créez un espace isolé et confidentiel en quelques secondes via Google — sans mot de passe ni carte bancaire.'
+                          : 'Create an isolated, private workspace in seconds with Google — no password or credit card required.'}
+                    </p>
+                  </div>
+
+                  {orgLookupError && (
+                    <div className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                      <span>{orgLookupError}</span>
+                      <button type="button" onClick={handleClearOrgLink} className="underline shrink-0 cursor-pointer">
+                        {t.close}
+                      </button>
+                    </div>
+                  )}
+
+                  {authError && (
+                    <p className="text-xs text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                      {authError}
+                    </p>
+                  )}
+
+                  <div className="space-y-3">
+                    <button type="button" onClick={handleSignIn} className={`${primaryBtnCls} w-full py-2.5 text-sm font-semibold`}>
+                      {lang === 'ar'
+                        ? 'إنشاء حساب ومساحة مجانية'
+                        : lang === 'fr'
+                          ? 'Créer un compte gratuit'
+                          : 'Create Free Account & Workspace'}
+                    </button>
+
+                    <div className="flex items-center justify-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span>
+                        {lang === 'ar'
+                          ? 'لديك حساب بالفعل؟'
+                          : lang === 'fr'
+                            ? 'Déjà inscrit ?'
+                            : 'Already have an account?'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSignIn}
+                        className="font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                      >
+                        {lang === 'ar'
+                          ? 'تسجيل الدخول'
+                          : lang === 'fr'
+                            ? 'Se connecter'
+                            : 'Sign in'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                    <Check className="w-3.5 h-3.5 shrink-0 mt-0.5 text-teal-700 dark:text-teal-400" />
+                    <span>
+                      {lang === 'ar'
+                        ? 'خصوصية تامة وعزل كامل لبيانات مؤسستك — لا يطّلع عليها أي طرف آخر.'
+                        : lang === 'fr'
+                          ? 'Confidentialité totale et isolation complète des données de chaque organisation.'
+                          : 'Complete privacy and strict data isolation for every organization.'}
+                    </span>
+                  </div>
+
+                  <details className="pt-3 border-t border-slate-200 dark:border-slate-800 group">
+                    <summary className="text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer list-none flex items-center justify-between gap-2">
+                      <span>
+                        {lang === 'ar'
+                          ? 'مدعوّ من مؤسستك؟ الدخول برمز المؤسسة'
+                          : lang === 'fr'
+                            ? 'Invité par votre organisation ? Entrer le code'
+                            : 'Invited by your organization? Enter code'}
+                      </span>
+                      <KeyRound className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                    </summary>
+                    <form onSubmit={handleOpenOrgByCode} className="pt-3 flex gap-2">
+                      <input
+                        value={orgCodeInput}
+                        onChange={(e) => setOrgCodeInput(e.target.value)}
+                        placeholder={t.saas.orgCodePlaceholder}
+                        className={`${inputCls} font-mono-num text-xs`}
+                      />
+                      <button type="submit" className={secondaryBtnCls}>
+                        {t.saas.openOrgLink}
+                      </button>
+                    </form>
+                  </details>
+                </>
+              )}
             </div>
           </div>
         </main>
@@ -816,7 +987,7 @@ export default function App() {
   if (isOwnerRoute && !isPlatformOwner) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-slate-900 dark:text-slate-100">
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/70 rounded-2xl p-8 space-y-5">
+        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/70 rounded-lg p-6 space-y-6">
           <div className="flex items-center justify-between">
             <div className="inline-flex items-center gap-2 text-red-700 dark:text-red-400 font-semibold text-sm">
               <ShieldAlert className="w-5 h-5" />
@@ -845,14 +1016,14 @@ export default function App() {
   if (isPlatformOwner) {
     return (
       <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <Lock className="w-5 h-5 text-teal-700 dark:text-teal-400 shrink-0" />
             <div className="min-w-0">
               <div className="text-sm font-bold text-slate-900 dark:text-slate-50 truncate">
                 {t.saas.ownerPortalTitle}
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                 {t.saas.rolePlatformOwner} · {profile?.email || firebaseUser.email}
               </div>
             </div>
@@ -897,6 +1068,8 @@ export default function App() {
             metrics={platformMetrics}
             vouchers={platformVouchers}
             updates={platformUpdates}
+            polls={platformPolls}
+            pollResponses={platformPollResponses}
             lang={lang}
             dark={dark}
             onRefresh={refreshPlatform}
@@ -928,13 +1101,9 @@ export default function App() {
         <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
           <form
             onSubmit={handleSelfServiceCreate}
-            className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 space-y-5"
+            className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-6"
           >
-            <div className="space-y-1.5">
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-400">
-                <Lock className="w-3.5 h-3.5" />
-                {t.saas.confidentialBadge}
-              </div>
+            <div className="space-y-2">
               <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
                 {t.saas.onboardingTitle}
               </h1>
@@ -988,7 +1157,7 @@ export default function App() {
             </div>
 
             {/* Terms of Use & Privacy Policy */}
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
               <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                 {t.saas.termsTitle}
               </div>
@@ -1012,7 +1181,7 @@ export default function App() {
             </label>
 
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-2">
-              <p className="text-[11px] text-slate-500 max-w-sm leading-relaxed">
+              <p className="text-xs text-slate-500 max-w-sm leading-relaxed">
                 {t.saas.emailDeliveryNote}
               </p>
               <button
@@ -1035,12 +1204,12 @@ export default function App() {
     const canRedeemHere = isAdmin || userOrg.adminEmail.toLowerCase() === (firebaseUser.email || '').toLowerCase();
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
-        <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-5">
+        <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-6">
           <div className="flex items-center justify-between">
             <span className="text-lg font-bold text-slate-900 dark:text-slate-50">{userOrg.name}</span>
             <LangSwitcher />
           </div>
-          <h1 className="text-xl font-semibold text-amber-700 dark:text-amber-400">{t.saas.subscriptionBlockedTitle}</h1>
+          <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-50">{t.saas.subscriptionBlockedTitle}</h1>
           <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">{t.saas.subscriptionBlockedBody}</p>
           <div className="text-xs font-mono-num text-slate-500">
             {t.saas.expiresOn}: {userOrg.subscriptionExpiresAt} · {userOrg.subscriptionStatus}
@@ -1092,7 +1261,7 @@ export default function App() {
     const isPending = profile.status === 'pending';
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
-        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 space-y-5">
+        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-6">
           <div className="flex items-center justify-between">
             <span className="text-lg font-bold text-slate-900 dark:text-slate-50">{userOrg?.name || t.brand}</span>
             <LangSwitcher />
@@ -1159,7 +1328,7 @@ export default function App() {
           if (visibleItems.length === 0) return null;
           return (
             <div key={group.key} className="space-y-1">
-              <div className="px-3 pb-1 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+              <div className="px-3 pb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
                 {t.navGroups[group.key]}
               </div>
               {visibleItems.map((item) => {
@@ -1194,7 +1363,7 @@ export default function App() {
           <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
             {profile?.displayName || firebaseUser.displayName || firebaseUser.email}
           </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+          <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
             {isPlatformOwner ? t.saas.rolePlatformOwner : isAdmin ? t.saas.roleOrgAdmin : t.roleSiteManager} · {profile?.email || firebaseUser.email}
           </div>
         </div>
@@ -1228,7 +1397,7 @@ export default function App() {
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
         <OfflineIndicator lang={lang} />
-        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 no-print">
+        <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1262,11 +1431,11 @@ export default function App() {
               type="button"
               onClick={handleOpenUpdates}
               aria-label={t.saas.updatesFeedTitle}
-              className="relative p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 p-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
               <Bell className="w-4 h-4" />
               {unreadUpdatesCount > 0 && (
-                <span className="absolute -top-1 -end-1 min-w-[16px] h-4 px-1 rounded-full bg-teal-700 text-white text-[10px] font-bold flex items-center justify-center font-mono-num">
+                <span className="text-xs font-semibold text-teal-700 dark:text-teal-400 font-mono-num">
                   {unreadUpdatesCount}
                 </span>
               )}
@@ -1293,9 +1462,9 @@ export default function App() {
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {!inPlatformMode && activeOrg && isExpiringSoon(activeOrg, 30) && (
-            <div className="mb-5 px-4 py-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-              <div className="text-xs text-amber-900 dark:text-amber-200 space-y-0.5">
-                <div className="font-semibold">
+            <div className="mb-6 px-4 py-4 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div className="text-xs text-slate-700 dark:text-slate-300 space-y-1">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
                   {t.saas.expiresOn}: <span className="font-mono-num">{activeOrg.subscriptionExpiresAt}</span> · {Math.max(0, getDaysUntilExpiry(activeOrg.subscriptionExpiresAt))} {t.saas.daysLeft}
                 </div>
                 <p>{t.saas.expiringBanner}</p>
@@ -1304,7 +1473,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveModule('admin_portal')}
-                  className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {t.saas.renewNowBtn}
                 </button>
@@ -1323,6 +1492,8 @@ export default function App() {
               metrics={platformMetrics}
               vouchers={platformVouchers}
               updates={platformUpdates}
+              polls={platformPolls}
+              pollResponses={platformPollResponses}
               lang={lang}
               dark={dark}
               onRefresh={refreshPlatform}
@@ -1386,40 +1557,208 @@ export default function App() {
         </main>
       </div>
 
-      {/* Automatic Platform Updates Feed Modal */}
+      {/* Automatic Platform Updates & Anonymous Opinion Polls Modal */}
       <Modal
         open={updatesOpen}
-        onClose={() => setUpdatesOpen(false)}
+        onClose={() => {
+          setUpdatesOpen(false);
+          setPollNotice('');
+        }}
         title={t.saas.updatesFeedTitle}
         size="lg"
       >
-        {platformUpdates.length === 0 ? (
-          <p className="text-sm text-slate-500 py-4">{t.saas.updatesFeedEmpty}</p>
-        ) : (
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[60vh] overflow-y-auto">
-            {platformUpdates.map((upd) => (
-              <div key={upd.id} className="py-3.5 space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-mono-num font-semibold text-teal-700 dark:text-teal-400">v{upd.version}</span>
-                  <span className="text-slate-300 dark:text-slate-700">·</span>
-                  <span className="text-slate-500">
-                    {upd.category === 'feature'
-                      ? t.saas.catFeature
-                      : upd.category === 'security'
-                        ? t.saas.catSecurity
-                        : upd.category === 'compliance'
-                          ? t.saas.catCompliance
-                          : t.saas.catMaintenance}
-                  </span>
-                  <span className="text-slate-300 dark:text-slate-700">·</span>
-                  <span className="font-mono-num text-slate-500">{upd.publishedAt}</span>
-                </div>
-                <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{upd.title}</h4>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed whitespace-pre-line">{upd.summary}</p>
+        <div className="space-y-6 max-h-[70vh] overflow-y-auto pe-1">
+          {platformPolls.length > 0 && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-teal-800 dark:text-teal-300">
+                <span className="inline-flex items-center gap-1.5">
+                  <MessageSquareHeart className="w-4 h-4" />
+                  {lang === 'ar'
+                    ? 'سبر الآراء المجهول حول المنصة'
+                    : lang === 'fr'
+                      ? 'Sondages anonymes sur la plateforme'
+                      : 'Anonymous Platform Opinion Polls'}
+                </span>
+                <span className="inline-flex items-center gap-1 font-normal text-slate-500">
+                  <Lock className="w-3 h-3" />
+                  {lang === 'ar' ? 'سرية تامة 100%' : lang === 'fr' ? '100 % anonyme' : '100% Anonymous'}
+                </span>
               </div>
-            ))}
-          </div>
-        )}
+
+              {pollNotice && (
+                <div className="px-4 py-2 rounded-lg border border-teal-200 dark:border-teal-900 bg-teal-50 dark:bg-teal-950/40 text-xs text-teal-900 dark:text-teal-200">
+                  {pollNotice}
+                </div>
+              )}
+
+              {platformPolls.map((poll) => {
+                const alreadyVoted = votedPollIds.includes(poll.id);
+                const draft = pollDrafts[poll.id] || { optionIndex: -1, rating: 0, comment: '' };
+                return (
+                  <div
+                    key={poll.id}
+                    className="rounded-lg border border-teal-200 dark:border-teal-900/70 bg-teal-50/40 dark:bg-teal-950/20 p-4 space-y-4"
+                  >
+                    <div className="space-y-1">
+                      <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {poll.question}
+                      </h4>
+                      <p className="text-xs text-slate-500">
+                        {lang === 'ar'
+                          ? 'لا يُرسل اسم مؤسستك أو بريدك الإلكتروني أو رابطك أبداً.'
+                          : lang === 'fr'
+                            ? 'Aucun nom d’organisation, e-mail ni lien n’est transmis.'
+                            : 'No organization name, email, or link is ever sent.'}
+                      </p>
+                    </div>
+
+                    {alreadyVoted ? (
+                      <div className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700 dark:text-teal-400">
+                        <Check className="w-3.5 h-3.5" />
+                        {lang === 'ar'
+                          ? 'تم استلام رأيك بسرية تامة — شكراً لك!'
+                          : lang === 'fr'
+                            ? 'Réponse enregistrée de manière anonyme — merci !'
+                            : 'Anonymous response recorded — thank you!'}
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="space-y-1.5">
+                          {poll.options.map((opt, idx) => (
+                            <label
+                              key={idx}
+                              className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${
+                                draft.optionIndex === idx
+                                  ? 'border-teal-600 bg-white dark:bg-slate-900 text-teal-900 dark:text-teal-200 font-medium'
+                                  : 'border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/50 text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              <input
+                                type="radio"
+                                name={`poll-${poll.id}`}
+                                checked={draft.optionIndex === idx}
+                                onChange={() =>
+                                  setPollDrafts((prev) => ({
+                                    ...prev,
+                                    [poll.id]: { ...draft, optionIndex: idx },
+                                  }))
+                                }
+                                className="text-teal-700"
+                              />
+                              <span>{opt}</span>
+                            </label>
+                          ))}
+                        </div>
+
+                        {poll.allowRating && (
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-slate-600 dark:text-slate-400">
+                              {lang === 'ar' ? 'التقييم (اختياري):' : lang === 'fr' ? 'Note (optionnel) :' : 'Rating (optional):'}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              {[1, 2, 3, 4, 5].map((star) => (
+                                <button
+                                  key={star}
+                                  type="button"
+                                  onClick={() =>
+                                    setPollDrafts((prev) => ({
+                                      ...prev,
+                                      [poll.id]: { ...draft, rating: star },
+                                    }))
+                                  }
+                                  className="p-0.5 cursor-pointer"
+                                  aria-label={`${star}/5`}
+                                >
+                                  <Star
+                                    className={`w-4 h-4 ${
+                                      star <= draft.rating
+                                        ? 'text-amber-500 fill-amber-500'
+                                        : 'text-slate-300 dark:text-slate-600'
+                                    }`}
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {poll.allowComment && (
+                          <textarea
+                            rows={2}
+                            maxLength={400}
+                            value={draft.comment}
+                            onChange={(e) =>
+                              setPollDrafts((prev) => ({
+                                ...prev,
+                                [poll.id]: { ...draft, comment: e.target.value },
+                              }))
+                            }
+                            placeholder={
+                              lang === 'ar'
+                                ? 'ملاحظة أو اقتراح اختياري (لا تكتب اسم مؤسستك أو بريدك)...'
+                                : lang === 'fr'
+                                  ? 'Suggestion optionnelle (ne mentionnez pas votre organisation)...'
+                                  : 'Optional suggestion (do not include your org name or email)...'
+                            }
+                            className={inputCls}
+                          />
+                        )}
+
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={draft.optionIndex < 0 || pollSubmittingId === poll.id}
+                            onClick={() => void handleVotePoll(poll)}
+                            className={primaryBtnCls}
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            {pollSubmittingId === poll.id
+                              ? t.saving
+                              : lang === 'ar'
+                                ? 'إرسال رأيي بسرية'
+                                : lang === 'fr'
+                                  ? 'Envoyer anonymement'
+                                  : 'Submit Anonymously'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {platformUpdates.length === 0 ? (
+            platformPolls.length === 0 && (
+              <p className="text-sm text-slate-500 py-4">{t.saas.updatesFeedEmpty}</p>
+            )
+          ) : (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
+              {platformUpdates.map((upd) => (
+                <div key={upd.id} className="py-3.5 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-mono-num font-semibold text-teal-700 dark:text-teal-400">v{upd.version}</span>
+                    <span className="text-slate-300 dark:text-slate-700">·</span>
+                    <span className="text-slate-500">
+                      {upd.category === 'feature'
+                        ? t.saas.catFeature
+                        : upd.category === 'security'
+                          ? t.saas.catSecurity
+                          : upd.category === 'compliance'
+                            ? t.saas.catCompliance
+                            : t.saas.catMaintenance}
+                    </span>
+                    <span className="text-slate-300 dark:text-slate-700">·</span>
+                    <span className="font-mono-num text-slate-500">{upd.publishedAt}</span>
+                  </div>
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{upd.title}</h4>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed whitespace-pre-line">{upd.summary}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </Modal>
 
       {/* Newly Generated / Rotated Secret Link & Code Modal */}
@@ -1442,7 +1781,7 @@ export default function App() {
             <div className="space-y-3">
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-slate-500">{t.saas.secretLinkLabel}</div>
+                  <div className="text-xs font-medium text-slate-500">{t.saas.secretLinkLabel}</div>
                   <div className="text-xs font-mono-num text-teal-700 dark:text-teal-400 break-all mt-0.5">
                     {buildOrgLink(newCreds.slug)}
                   </div>
@@ -1452,14 +1791,14 @@ export default function App() {
                   onClick={() => void copyNewCred('link', buildOrgLink(newCreds.slug))}
                   className={secondaryBtnCls}
                 >
-                  {credsCopied === 'link' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  {credsCopied === 'link' ? <Check className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" /> : <Copy className="w-3.5 h-3.5" />}
                   {credsCopied === 'link' ? t.saas.copied : t.saas.copyLink}
                 </button>
               </div>
               {newCreds.accessCode && (
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="text-[11px] font-medium text-slate-500">{t.saas.secretCodeLabel}</div>
+                    <div className="text-xs font-medium text-slate-500">{t.saas.secretCodeLabel}</div>
                     <div className="text-xs font-mono-num text-slate-900 dark:text-slate-100 break-all mt-0.5">
                       {newCreds.accessCode}
                     </div>
@@ -1469,13 +1808,13 @@ export default function App() {
                     onClick={() => void copyNewCred('code', newCreds.accessCode || '')}
                     className={secondaryBtnCls}
                   >
-                    {credsCopied === 'code' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    {credsCopied === 'code' ? <Check className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" /> : <Copy className="w-3.5 h-3.5" />}
                     {credsCopied === 'code' ? t.saas.copied : t.saas.copyCode}
                   </button>
                 </div>
               )}
             </div>
-            <p className="text-[11px] text-slate-500 leading-relaxed">{t.saas.emailDeliveryNote}</p>
+            <p className="text-xs text-slate-500 leading-relaxed">{t.saas.emailDeliveryNote}</p>
             <div className="flex justify-end">
               <button type="button" onClick={() => setNewCreds(null)} className={primaryBtnCls}>
                 {t.close}

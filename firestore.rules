@@ -175,6 +175,35 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidPlatformPoll(data) {
+      return data.keys().hasAll(['question', 'options', 'allowRating', 'allowComment', 'active', 'publishedAt', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['question', 'options', 'allowRating', 'allowComment', 'active', 'publishedAt', 'ownerId', 'createdAt'])
+        && isStr(data.question, 3, 220)
+        && data.options is list && data.options.size() >= 2 && data.options.size() <= 6
+        && isStr(data.options[0], 1, 80)
+        && isStr(data.options[1], 1, 80)
+        && (data.options.size() < 3 || isStr(data.options[2], 1, 80))
+        && (data.options.size() < 4 || isStr(data.options[3], 1, 80))
+        && (data.options.size() < 5 || isStr(data.options[4], 1, 80))
+        && (data.options.size() < 6 || isStr(data.options[5], 1, 80))
+        && data.allowRating is bool
+        && data.allowComment is bool
+        && data.active is bool
+        && isStr(data.publishedAt, 8, 30)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPlatformPollResponse(data) {
+      return data.keys().hasAll(['pollId', 'optionIndex', 'createdAt'])
+        && data.keys().hasOnly(['pollId', 'optionIndex', 'rating', 'comment', 'createdAt'])
+        && isValidId(data.pollId)
+        && data.optionIndex is int && data.optionIndex >= 0 && data.optionIndex <= 5
+        && (!('rating' in data) || (data.rating is int && data.rating >= 1 && data.rating <= 5))
+        && isOptStr(data, 'comment', 400)
+        && data.createdAt is timestamp;
+    }
+
     function isValidOrgRequest(data) {
       return data.keys().hasAll(['orgName', 'slugWanted', 'contactName', 'adminEmail', 'expectedSites', 'status', 'createdAt'])
         && data.keys().hasOnly(['orgName', 'slugWanted', 'contactName', 'adminEmail', 'phone', 'country', 'expectedSites', 'message', 'status', 'createdOrgId', 'createdAt'])
@@ -666,6 +695,32 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt;
       allow delete: if isValidId(updateId) && isPlatformOwner();
+    }
+
+    // Anonymous opinion polls / feedback surveys broadcast by Central Administration
+    match /platformPolls/{pollId} {
+      allow get: if isValidId(pollId) && isVerified();
+      allow list: if isVerified();
+      allow create: if isValidId(pollId) && isPlatformOwner() && isValidPlatformPoll(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(pollId) && isPlatformOwner() && isValidPlatformPoll(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(pollId) && isPlatformOwner();
+    }
+
+    // Strictly anonymous poll responses (NO uid, NO email, NO orgId, NO slug!)
+    match /platformPollResponses/{responseId} {
+      allow get: if isValidId(responseId) && isPlatformOwner();
+      allow list: if isPlatformOwner();
+      allow create: if isValidId(responseId) && isVerified() && isValidPlatformPollResponse(incoming())
+        && exists(/databases/$(database)/documents/platformPolls/$(incoming().pollId))
+        && get(/databases/$(database)/documents/platformPolls/$(incoming().pollId)).data.active == true
+        && incoming().optionIndex < get(/databases/$(database)/documents/platformPolls/$(incoming().pollId)).data.options.size()
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(responseId) && isPlatformOwner();
     }
 
     // Legacy orgRequests collection: locked down (no PII list by owner; only count if ever needed)
