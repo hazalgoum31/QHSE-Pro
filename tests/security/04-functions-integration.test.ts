@@ -44,6 +44,30 @@ async function createEmulatorUser(email: string, verifyEmail: boolean): Promise<
   if (!signedIn.ok || !refreshed.idToken) {
     throw new Error(`Auth Emulator re-authentication failed: ${refreshed.error?.message || signedIn.status}`);
   }
+
+  // Verify both the Auth Emulator user record and the freshly issued JWT claim.
+  // This prevents a stale/unverified token from being mistaken for a Functions auth failure.
+  const lookup = await fetch(`${AUTH_URL}/accounts:lookup?key=${API_KEY}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ idToken: refreshed.idToken }),
+  });
+  const lookupResult = await lookup.json() as {
+    users?: Array<{ emailVerified?: boolean }>;
+    error?: { message?: string };
+  };
+  if (!lookup.ok || !lookupResult.users?.[0]) {
+    throw new Error(`Auth Emulator account lookup failed: ${lookupResult.error?.message || lookup.status}`);
+  }
+
+  const jwtPayload = JSON.parse(
+    Buffer.from(refreshed.idToken.split('.')[1], 'base64url').toString('utf8'),
+  ) as { email_verified?: boolean };
+  if (lookupResult.users[0].emailVerified !== true || jwtPayload.email_verified !== true) {
+    throw new Error(
+      `Auth Emulator verification mismatch: accountEmailVerified=${lookupResult.users[0].emailVerified === true}, tokenEmailVerified=${jwtPayload.email_verified === true}`,
+    );
+  }
   return refreshed.idToken;
 }
 
