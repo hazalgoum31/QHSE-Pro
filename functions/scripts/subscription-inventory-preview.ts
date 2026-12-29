@@ -34,6 +34,20 @@ export function assertEmulatorOnly(): void {
   }
 }
 
+/** Creates an Admin SDK client only after proving the process targets the isolated local Emulator. */
+export function initializeEmulatorInventoryDb(
+  projectId = EMULATOR_PROJECT_ID,
+  appName = 'subscription-inventory-preview'
+): { db: Firestore; deleteApp: () => Promise<void> } {
+  assertEmulatorOnly();
+  if (projectId !== EMULATOR_PROJECT_ID) {
+    throw new Error('Safety stop: unexpected Emulator project ID.');
+  }
+  const app = getApps().find((item) => item.name === appName)
+    ?? initializeApp({ projectId }, appName);
+  return { db: getFirestore(app), deleteApp: () => app.delete() };
+}
+
 function toInput(snapshot: QueryDocumentSnapshot): SubscriptionBackfillInput {
   const data = snapshot.data();
   return {
