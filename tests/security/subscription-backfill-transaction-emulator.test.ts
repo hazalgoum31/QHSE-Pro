@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
-  collection,
   doc,
   getDoc,
   runTransaction,
@@ -243,6 +242,34 @@ describe('Subscription backfill Stage 6 — Emulator transaction and concurrency
       const runA = await getDoc(doc(db, '__stage6EmulatorRuns', first.runId));
       const runB = await getDoc(doc(db, '__stage6EmulatorRuns', second.runId));
       expect(Number(runA.exists()) + Number(runB.exists())).toBe(1);
+    });
+  });
+
+
+  it('preserves a concurrent trusted renewal regardless of commit order', async () => {
+    const manifest = createManifest('stage6-renewal-race-001', [{ id: 'stage6-org-a' }]);
+
+    await withSeededOrganizations([{ id: 'stage6-org-a' }], async (db) => {
+      const renewal = runTransaction(db, async (transaction) => {
+        const reference = doc(db, 'organizations', 'stage6-org-a');
+        const snapshot = await transaction.get(reference);
+        if (!snapshot.exists()) throw new Error('Organization fixture is missing.');
+        transaction.update(reference, {
+          subscriptionExpiresAt: '2028-03-31',
+          subscriptionAccessUntil: Timestamp.fromDate(new Date('2028-04-01T00:00:00.000Z')),
+        });
+      });
+
+      const backfill = applyManifestInEmulatorTest(db, manifest);
+      const [, backfillResult] = await Promise.all([renewal, backfill]);
+
+      const organization = await getDoc(doc(db, 'organizations', 'stage6-org-a'));
+      expect(organization.get('subscriptionExpiresAt')).toBe('2028-03-31');
+      expect(sameTimestamp(
+        organization.get('subscriptionAccessUntil'),
+        '2028-04-01T00:00:00.000Z'
+      )).toBe(true);
+      expect(['APPLIED', 'CONFLICT']).toContain(backfillResult);
     });
   });
 
