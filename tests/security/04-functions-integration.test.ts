@@ -24,17 +24,40 @@ async function createEmulatorUser(email: string, verifyEmail: boolean): Promise<
   }
   if (!verifyEmail) return account.idToken;
 
+  const verificationRequest = await fetch(`${AUTH_URL}/accounts:sendOobCode?key=${API_KEY}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ requestType: 'VERIFY_EMAIL', idToken: account.idToken }),
+  });
+  const verificationResult = await verificationRequest.json() as { error?: { message?: string } };
+  if (!verificationRequest.ok) {
+    throw new Error(`Auth Emulator verification email request failed: ${verificationResult.error?.message || verificationRequest.status}`);
+  }
+
+  // Complete the real emulator verification flow using its non-interactive OOB code endpoint.
+  const pendingCodes = await fetch(`http://127.0.0.1:9099/emulator/v1/projects/${PROJECT_ID}/oobCodes`);
+  const pendingResult = await pendingCodes.json() as {
+    oobCodes?: Array<{ email?: string; requestType?: string; oobCode?: string }>;
+  };
+  const verificationCode = pendingResult.oobCodes?.find(
+    (entry) => entry.email?.toLowerCase() === email.toLowerCase()
+      && entry.requestType === 'VERIFY_EMAIL',
+  )?.oobCode;
+  if (!pendingCodes.ok || !verificationCode) {
+    throw new Error('Auth Emulator did not expose the expected email verification code.');
+  }
+
   const updated = await fetch(`${AUTH_URL}/accounts:update?key=${API_KEY}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ idToken: account.idToken, emailVerified: true, returnSecureToken: true }),
+    body: JSON.stringify({ oobCode: verificationCode }),
   });
-  const updateResult = await updated.json() as { error?: { message?: string } };
-  if (!updated.ok) {
+  const updateResult = await updated.json() as { emailVerified?: boolean; error?: { message?: string } };
+  if (!updated.ok || updateResult.emailVerified !== true) {
     throw new Error(`Auth Emulator email verification failed: ${updateResult.error?.message || updated.status}`);
   }
 
-  // Re-authenticate after changing emailVerified so the ID token carries the updated claim.
+  // Re-authenticate after completing email verification so the ID token carries the verified claim.
   const signedIn = await fetch(`${AUTH_URL}/accounts:signInWithPassword?key=${API_KEY}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
