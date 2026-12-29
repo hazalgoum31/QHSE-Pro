@@ -33,6 +33,21 @@ Official references:
 - [Firestore Security Rules structure and limits](https://firebase.google.com/docs/firestore/security/rules-structure)
 - [Firestore Security Rules conditions and access-call limits](https://firebase.google.com/docs/firestore/security/rules-conditions)
 
+
+## 3.1 Read-only inventory adapter boundary
+
+The Stage 3 reader originally accepted an arbitrary Admin SDK `Firestore` object as an argument. Although its CLI entry point checked the Emulator environment, a caller importing the exported reader could supply a different database object and bypass that CLI guard. This was a read-boundary weakness even though the reader itself contains no write calls.
+
+Stage 7 narrows that boundary:
+
+- the reader accepts only a module-branded `EmulatorInventoryClient` returned by `initializeEmulatorInventoryDb()`;
+- the reader revalidates the current local Emulator host and exact demo project on every call;
+- the factory refuses to reuse an already initialized Firebase app name, avoiding accidental reuse of an app configured elsewhere;
+- the CLI now uses this same factory and closes the app in a `finally` block;
+- tests reject a raw Firestore object, reject a changed/non-local host, and reject Firebase app-name reuse.
+
+This is a defensive application-level guard, not a substitute for network egress restrictions, separate emulator credentials, or production IAM isolation. No reader should be pointed at production as part of this project stage.
+
 ## 3. Stage 7 Rules change
 
 ### Implemented refactor
