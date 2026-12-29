@@ -1,3 +1,5 @@
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { getEmulatorAdminAuth } from './emulatorGuard';
 import type { BackfillActor, BackfillCapability, BackfillRole } from './types';
 
 export class BackfillAuthorizationError extends Error {
@@ -14,25 +16,63 @@ export class BackfillAuthorizationError extends Error {
   }
 }
 
-/**
- * IAM-01 Least-Privilege & Separation-of-Duties Matrix:
- * - PREVIEW_READER: read-only inventory & dry-run preview ONLY
- * - MIGRATION_EXECUTOR: manifest lock, forward backfill execution, and recovery resume ONLY
- * - ROLLBACK_EXECUTOR: compare-before-restore rollback execution ONLY
- * - AUDIT_READER: read-only durable audit log inspection ONLY
- *
- * Notice: NO role has permission to mutate or delete durable audit logs.
- */
+const verifiedActors = new WeakSet<object>();
+const VALID_ROLES = new Set<BackfillRole>([
+  'PREVIEW_READER',
+  'MIGRATION_EXECUTOR',
+  'ROLLBACK_EXECUTOR',
+  'AUDIT_READER',
+]);
+
 const ROLE_CAPABILITIES: Record<BackfillRole, ReadonlySet<BackfillCapability>> = {
   PREVIEW_READER: new Set<BackfillCapability>(['inventory:preview']),
-  MIGRATION_EXECUTOR: new Set<BackfillCapability>([
-    'manifest:lock',
-    'migration:execute',
-    'migration:resume',
-  ]),
+  MIGRATION_EXECUTOR: new Set<BackfillCapability>(['manifest:lock', 'migration:execute', 'migration:resume']),
   ROLLBACK_EXECUTOR: new Set<BackfillCapability>(['rollback:execute']),
   AUDIT_READER: new Set<BackfillCapability>(['audit:read']),
 };
+
+/** Resolve a trusted actor from a signed Firebase ID token and server-issued custom role claim. */
+export async function resolveBackfillActor(idToken: string): Promise<BackfillActor> {
+  if (typeof idToken !== 'string' || idToken.trim().length < 20) {
+    throw new BackfillAuthorizationError('anonymous', 'UNVERIFIED', 'inventory:preview', 'A Firebase ID token is required.');
+  }
+
+  let decoded: DecodedIdToken;
+  try {
+    decoded = await getEmulatorAdminAuth().verifyIdToken(idToken, true);
+  } catch {
+    throw new BackfillAuthorizationError(
+      'anonymous',
+      'UNVERIFIED',
+      'inventory:preview',
+      'Firebase ID token verification or revocation check failed.'
+    );
+  }
+
+  const roleValue = decoded.qhseBackfillRole;
+  if (
+    typeof decoded.uid !== 'string' ||
+    decoded.uid.trim().length < 3 ||
+    decoded.email_verified !== true ||
+    typeof roleValue !== 'string' ||
+    !VALID_ROLES.has(roleValue as BackfillRole)
+  ) {
+    throw new BackfillAuthorizationError(
+      typeof decoded.uid === 'string' ? decoded.uid : 'anonymous',
+      'UNAUTHORIZED',
+      'inventory:preview',
+      'A verified email and server-issued qhseBackfillRole claim are required.'
+    );
+  }
+
+  const actor: BackfillActor = Object.freeze({
+    actorId: decoded.uid,
+    role: roleValue as BackfillRole,
+    ...(typeof decoded.email === 'string' ? { email: decoded.email } : {}),
+  });
+  verifiedActors.add(actor);
+  return actor;
+}
 
 export function hasCapability(role: BackfillRole, capability: BackfillCapability): boolean {
   const allowed = ROLE_CAPABILITIES[role];
@@ -43,25 +83,26 @@ export function assertAuthorized(
   actor: BackfillActor | null | undefined,
   requiredCapability: BackfillCapability
 ): BackfillActor {
-  if (!actor || typeof actor.actorId !== 'string' || actor.actorId.trim().length < 3) {
+  if (!actor || typeof actor !== 'object') {
+    throw new BackfillAuthorizationError('anonymous', 'NONE', requiredCapability, 'A process-verified Backfill actor is required.');
+  }
+  if (!verifiedActors.has(actor)) {
     throw new BackfillAuthorizationError(
-      actor?.actorId ?? 'anonymous',
-      actor?.role ?? 'NONE',
+      typeof actor.actorId === 'string' ? actor.actorId : 'anonymous',
+      typeof actor.role === 'string' ? actor.role : 'UNKNOWN',
       requiredCapability,
-      `UNAUTHORIZED_IDENTITY: Valid actor identity required for capability "${requiredCapability}".`
+      'UNTRUSTED_ACTOR: Caller-supplied actor objects are rejected; verify a Firebase ID token first.'
     );
   }
-
   const allowedSet = ROLE_CAPABILITIES[actor.role];
   if (!allowedSet || !allowedSet.has(requiredCapability)) {
     throw new BackfillAuthorizationError(
       actor.actorId,
       actor.role ?? 'UNKNOWN',
       requiredCapability,
-      `PERMISSION_DENIED: Role "${actor.role}" is not authorized for "${requiredCapability}".`
+      'Role "' + actor.role + '" is not authorized for "' + requiredCapability + '".'
     );
   }
-
   return actor;
 }
 

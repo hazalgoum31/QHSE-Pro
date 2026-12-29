@@ -1137,6 +1137,10 @@ service cloud.firestore {
     // Admin-SDK-only Subscription Backfill state and immutable audit records.
     // Explicitly deny all client SDK access; trusted server authorization is enforced
     // separately through the dedicated Emulator-guarded Admin SDK module.
+    match /backfillPreviews/{snapshotId} {
+      allow read, write: if false;
+    }
+
     match /backfillRuns/{runId} {
       allow read, write: if false;
       match /items/{orgId} {

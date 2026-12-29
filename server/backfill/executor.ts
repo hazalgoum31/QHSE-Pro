@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
-import { appendAuditEventInTx, appendSystemAuditEvent } from './auditLog';
+import { appendAuditEventInTx } from './auditLog';
 import { assertEmulatorOnly } from './emulatorGuard';
 import { assertAuthorized } from './iam';
 import {
   assertAndLockConsistentManifest,
   buildPreImage,
-  verifyManifestHash,
+  getStoredInventorySnapshot,
 } from './inventory';
 import type {
   BackfillActor,
@@ -29,6 +29,23 @@ export const DEFAULT_STOP_POLICY: StopPolicyConfig = {
   batchSize: 10,
 };
 
+export function resolveStopPolicy(partial?: Partial<StopPolicyConfig>): StopPolicyConfig {
+  const policy: StopPolicyConfig = { ...DEFAULT_STOP_POLICY, ...partial };
+  if (!Number.isInteger(policy.batchSize) || policy.batchSize < 1 || policy.batchSize > 500) {
+    throw new BackfillRunStateError('INVALID_STOP_POLICY: batchSize must be an integer between 1 and 500.');
+  }
+  if (!Number.isInteger(policy.maxConflicts) || policy.maxConflicts < 0 || policy.maxConflicts > 10000) {
+    throw new BackfillRunStateError('INVALID_STOP_POLICY: maxConflicts must be an integer between 0 and 10000.');
+  }
+  if (!Number.isInteger(policy.maxFailures) || policy.maxFailures < 0 || policy.maxFailures > 10000) {
+    throw new BackfillRunStateError('INVALID_STOP_POLICY: maxFailures must be an integer between 0 and 10000.');
+  }
+  if (typeof policy.stopOnUnexpectedChange !== 'boolean') {
+    throw new BackfillRunStateError('INVALID_STOP_POLICY: stopOnUnexpectedChange must be boolean.');
+  }
+  return policy;
+}
+
 export class BackfillRunStateError extends Error {
   constructor(message: string) {
     super(message);
@@ -50,6 +67,7 @@ function preImagesEqual(
     a.lastVoucherCode === b.lastVoucherCode &&
     a.subscriptionStartsAtTsMillis === b.subscriptionStartsAtTsMillis &&
     a.subscriptionExpiresAtTsMillis === b.subscriptionExpiresAtTsMillis &&
+    a.subscriptionAccessUntilMillis === b.subscriptionAccessUntilMillis &&
     a.subscriptionBackfillVersion === b.subscriptionBackfillVersion
   );
 }
@@ -65,6 +83,7 @@ function matchesTargetPostImage(
     current.subscriptionExpiresAt === entry.postImage.subscriptionExpiresAt &&
     current.subscriptionStartsAtTsMillis === entry.postImage.subscriptionStartsAtTsMillis &&
     current.subscriptionExpiresAtTsMillis === entry.postImage.subscriptionExpiresAtTsMillis &&
+    current.subscriptionAccessUntilMillis === entry.preImage.subscriptionAccessUntilMillis &&
     current.subscriptionBackfillVersion === entry.postImage.subscriptionBackfillVersion
   );
 }
@@ -101,6 +120,9 @@ async function processSingleOrgAtomic(
 
       if (itemSnap.exists) {
         const existingItem = itemSnap.data() as BackfillExecutionItem;
+        if (existingItem.status === 'ROLLED_BACK') {
+          return { outcome: 'UNEXPECTED_CHANGE', reason: 'ROLLED_BACK_ITEM_CANNOT_BE_REAPPLIED' };
+        }
         if (existingItem.status === 'APPLIED' || existingItem.status === 'SKIPPED_IDEMPOTENT') {
           return { outcome: 'SKIPPED_IDEMPOTENT' };
         }
@@ -445,14 +467,14 @@ export async function executeBackfill(
     projectId?: string;
   }
 ): Promise<ExecuteBackfillResult> {
-  assertEmulatorOnly(options?.projectId);
+  assertEmulatorOnly(options?.projectId, db);
   assertAuthorized(actor, 'migration:execute');
 
   const runId = options?.runId ?? `run_${Date.now()}_${randomUUID().slice(0, 8)}`;
-  await assertAndLockConsistentManifest(db, actor, snapshot, runId);
+  const trustedSnapshot = await assertAndLockConsistentManifest(db, actor, snapshot, runId);
 
-  const policy: StopPolicyConfig = { ...DEFAULT_STOP_POLICY, ...options?.stopPolicy };
-  const eligibleEntries = snapshot.entries.filter((e) => e.eligible);
+  const policy = resolveStopPolicy(options?.stopPolicy);
+  const eligibleEntries = trustedSnapshot.entries.filter((e) => e.eligible);
   const runRef = db.collection(BACKFILL_RUNS_COLLECTION).doc(runId);
   const nowIso = new Date().toISOString();
 
@@ -464,7 +486,7 @@ export async function executeBackfill(
     const existingSnap = await tx.get(runRef);
     if (existingSnap.exists) {
       const existing = existingSnap.data() as BackfillRunRecord;
-      if (existing.manifestHash !== snapshot.manifestHash) {
+      if (existing.manifestHash !== trustedSnapshot.manifestHash) {
         throw new BackfillRunStateError(
           `MANIFEST_MISMATCH: Run "${runId}" already exists with a different manifestHash.`
         );
@@ -475,7 +497,7 @@ export async function executeBackfill(
           eventType: 'ORG_SKIPPED_IDEMPOTENT',
           actorId: actor.actorId,
           actorRole: actor.role,
-          manifestHash: snapshot.manifestHash,
+          manifestHash: trustedSnapshot.manifestHash,
           outcome: 'RUN_ALREADY_COMPLETED_IDEMPOTENT',
         });
         return { mode: 'ALREADY_COMPLETED', existingRun: existing };
@@ -490,10 +512,10 @@ export async function executeBackfill(
       );
     }
 
-    const newRun: BackfillRunRecord & { eligibleEntries: InventoryEntry[] } = {
+    const newRun: BackfillRunRecord = {
       runId,
-      manifestHash: snapshot.manifestHash,
-      snapshotId: snapshot.snapshotId,
+      manifestHash: trustedSnapshot.manifestHash,
+      snapshotId: trustedSnapshot.snapshotId,
       status: 'RUNNING',
       actorId: actor.actorId,
       actorRole: actor.role,
@@ -503,7 +525,6 @@ export async function executeBackfill(
       conflictCount: 0,
       failedCount: 0,
       processedOrgIds: [],
-      eligibleEntries,
       stateHistory: [
         {
           fromStatus: 'NONE',
@@ -524,7 +545,7 @@ export async function executeBackfill(
       eventType: 'RUN_STARTED',
       actorId: actor.actorId,
       actorRole: actor.role,
-      manifestHash: snapshot.manifestHash,
+      manifestHash: trustedSnapshot.manifestHash,
       targetOrgIds: eligibleEntries.map((e) => e.orgId),
       outcome: 'RUNNING',
       details: { totalEligible: eligibleEntries.length, batchSize: policy.batchSize },
@@ -548,7 +569,7 @@ export async function executeBackfill(
     };
   }
 
-  return runBatchedEntries(db, runId, snapshot.manifestHash, actor, eligibleEntries, policy, {
+  return runBatchedEntries(db, runId, trustedSnapshot.manifestHash, actor, eligibleEntries, policy, {
     allowRetryFailed: false,
     skipExistingConflict: false,
     hooks: options?.hooks,
@@ -570,11 +591,18 @@ export async function resumeBackfill(
     projectId?: string;
   }
 ): Promise<ExecuteBackfillResult> {
-  assertEmulatorOnly(options?.projectId);
+  assertEmulatorOnly(options?.projectId, db);
   assertAuthorized(actor, 'migration:resume');
 
   const runRef = db.collection(BACKFILL_RUNS_COLLECTION).doc(runId);
-  const policy: StopPolicyConfig = { ...DEFAULT_STOP_POLICY, ...options?.stopPolicy };
+  const initialRunSnap = await runRef.get();
+  if (!initialRunSnap.exists) throw new BackfillRunStateError('RUN_NOT_FOUND: Backfill run does not exist.');
+  const initialRun = initialRunSnap.data() as BackfillRunRecord;
+  const trustedSnapshot = await getStoredInventorySnapshot(db, initialRun.snapshotId);
+  if (trustedSnapshot.manifestHash !== initialRun.manifestHash) {
+    throw new BackfillRunStateError('MANIFEST_MISMATCH: Run does not match its trusted preview.');
+  }
+  const policy = resolveStopPolicy(options?.stopPolicy);
   const nowIso = new Date().toISOString();
 
   const { manifestHash, eligibleEntries } = await db.runTransaction<{
@@ -585,39 +613,16 @@ export async function resumeBackfill(
     if (!snap.exists) {
       throw new BackfillRunStateError(`RUN_NOT_FOUND: Backfill run "${runId}" does not exist.`);
     }
-    const runData = snap.data() as BackfillRunRecord & { eligibleEntries: InventoryEntry[] };
+    const runData = snap.data() as BackfillRunRecord;
+    if (runData.snapshotId !== trustedSnapshot.snapshotId || runData.manifestHash !== trustedSnapshot.manifestHash) {
+      throw new BackfillRunStateError('MANIFEST_MISMATCH: Run state no longer references its trusted preview.');
+    }
     if (runData.status !== 'STOPPED' && runData.status !== 'FAILED') {
       throw new BackfillRunStateError(
-        `RESUME_DENIED: Run "${runId}" has status "${runData.status}". Only STOPPED or FAILED runs can be resumed.`
+        'RESUME_DENIED: Only STOPPED or FAILED runs can be resumed. Rollback states are terminal for forward execution.'
       );
     }
-
-    const tempSnapshot: InventorySnapshot = {
-      snapshotId: runData.snapshotId,
-      manifestHash: runData.manifestHash,
-      pageSize: 1,
-      pageCount: 1,
-      totalScanned: runData.eligibleEntries.length,
-      eligibleCount: runData.eligibleEntries.length,
-      skippedCount: 0,
-      consistent: true,
-      driftDetected: false,
-      driftDetails: [],
-      entries: runData.eligibleEntries,
-      createdAtIso: runData.createdAtIso,
-      createdBy: runData.actorId,
-    };
-    if (!verifyManifestHash(tempSnapshot)) {
-      await appendSystemAuditEvent(db, {
-        runId,
-        eventType: 'INVENTORY_INCONSISTENT',
-        actorId: actor.actorId,
-        actorRole: actor.role,
-        manifestHash: runData.manifestHash,
-        outcome: 'RESUME_REJECTED_HASH_MISMATCH',
-      });
-      throw new BackfillRunStateError('MANIFEST_TAMPERED: Stored manifest entries failed hash check.');
-    }
+    const eligibleEntries = trustedSnapshot.entries.filter((entry) => entry.eligible);
 
     const transition = {
       fromStatus: runData.status,
@@ -648,7 +653,7 @@ export async function resumeBackfill(
 
     return {
       manifestHash: runData.manifestHash,
-      eligibleEntries: runData.eligibleEntries,
+      eligibleEntries,
     };
   });
 

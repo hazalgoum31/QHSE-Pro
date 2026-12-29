@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { FieldValue, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import { assertAuthorized } from './iam';
+import { ALLOWED_EMULATOR_PROJECT_ID, assertEmulatorOnly } from './emulatorGuard';
 import type { AuditEventType, BackfillActor, BackfillRole, DurableAuditEvent } from './types';
 
 export const BACKFILL_AUDIT_COLLECTION = 'backfillAuditLogs';
@@ -80,6 +81,7 @@ export function appendAuditEventInTx(
   tx: Transaction,
   input: NewAuditEventInput
 ): string {
+  assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID, db);
   const { eventId, payload } = buildAuditDoc(input);
   const ref = db.collection(BACKFILL_AUDIT_COLLECTION).doc(eventId);
   tx.create(ref, payload);
@@ -94,6 +96,7 @@ export async function appendSystemAuditEvent(
   db: Firestore,
   input: NewAuditEventInput
 ): Promise<string> {
+  assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID, db);
   const { eventId, payload } = buildAuditDoc(input);
   const ref = db.collection(BACKFILL_AUDIT_COLLECTION).doc(eventId);
   await ref.create(payload);
@@ -108,6 +111,7 @@ export async function readAuditLogs(
   actor: BackfillActor,
   runId?: string
 ): Promise<DurableAuditEvent[]> {
+  assertEmulatorOnly(ALLOWED_EMULATOR_PROJECT_ID, db);
   assertAuthorized(actor, 'audit:read');
 
   const colRef = db.collection(BACKFILL_AUDIT_COLLECTION);
