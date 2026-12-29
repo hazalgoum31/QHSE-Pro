@@ -3,9 +3,11 @@ name: Security & Rules Emulator Gate
 on:
   push:
     branches:
+      - main
       - qhse-pro-development
   pull_request:
     branches:
+      - main
       - qhse-pro-development
   workflow_dispatch:
 
@@ -43,7 +45,7 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Run Firestore Emulator Security Tests (Isolated)
+      - name: Run Firestore Emulator Security Tests (including Central Run-Lock Service)
         run: |
           mkdir -p reports
           firebase emulators:exec --project demo-qhse-pro-security-test --only firestore "npx vitest run --reporter=verbose --reporter=junit --outputFile=reports/security-emulator-results.xml"
