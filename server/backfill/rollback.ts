@@ -328,7 +328,7 @@ export async function executeRollback(
     }
     appendAuditEventInTx(db, tx, {
       runId,
-      eventType: 'ROLLBACK_COMPLETED',
+      eventType: finalStatus === 'ROLLBACK_PARTIAL' ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED',
       actorId: actor.actorId,
       actorRole: actor.role,
       manifestHash: runData.manifestHash,
