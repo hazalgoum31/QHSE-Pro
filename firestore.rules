@@ -91,28 +91,26 @@ service cloud.firestore {
     // Keep the role, active-subscription, site-scope, and field allowlist
     // checks in one bounded expression path.
     function canUpdateRisk(existingRisk, incomingRisk) {
-      let orgId = existingRisk.orgId;
-      let siteId = existingRisk.siteId;
       let profilePath = /databases/$(database)/documents/users/$(request.auth.uid);
-      let organizationPath = /databases/$(database)/documents/organizations/$(orgId);
+      let organizationPath = /databases/$(database)/documents/organizations/$(existingRisk.orgId);
       let hasProfile = exists(profilePath);
       let hasOrganization = exists(organizationPath);
       let profileData = hasProfile ? get(profilePath).data : {};
       let organizationData = hasOrganization ? get(organizationPath).data : {};
       let activeTenantProfile = isVerified()
-        && orgId is string
+        && existingRisk.orgId is string
         && hasProfile
         && hasOrganization
         && profileData.status == 'active'
-        && profileData.orgId == orgId
+        && profileData.orgId == existingRisk.orgId
         && organizationData.subscriptionStatus in ['active', 'trial']
         && organizationData.subscriptionAccessUntil is timestamp
         && request.time < organizationData.subscriptionAccessUntil;
       let isAdmin = activeTenantProfile && profileData.role == 'admin';
       let isAssignedSiteManager = activeTenantProfile
         && profileData.role == 'site_manager'
-        && siteId is string
-        && siteId in profileData.siteIds;
+        && existingRisk.siteId is string
+        && existingRisk.siteId in profileData.siteIds;
       return isAdmin || (
         isAssignedSiteManager
         && existingRisk.status == 'active'
