@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { initializeApp } from 'firebase-admin/app';
-import { FieldValue, getFirestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/v2/https';
 
 const app = initializeApp();
@@ -33,6 +33,9 @@ function addDays(base: string, days: number): string {
   const date = new Date(base.slice(0, 10) + 'T00:00:00.000Z');
   date.setUTCDate(date.getUTCDate() + days);
   return date.toISOString().slice(0, 10);
+}
+function subscriptionAccessUntil(expiresAt: string): Timestamp {
+  return Timestamp.fromDate(new Date(addDays(expiresAt, 1) + 'T00:00:00.000Z'));
 }
 function verified(request: CallableRequest<unknown>): { uid: string; email: string } {
   const email = String(request.auth?.token.email || '').toLowerCase();
@@ -99,7 +102,8 @@ export const createSelfServiceOrganization = onCall({ region: REGION }, async (r
     tx.create(orgRef, {
       name, slug: newSlug, accessCode: newAccessCode, metricId, adminEmail: email, country, phone,
       plan: 'trial', subscriptionStatus: 'trial', subscriptionStartsAt: startsAt,
-      subscriptionExpiresAt: expiresAt, maxSites, annualPriceUsd: 0,
+      subscriptionExpiresAt: expiresAt, subscriptionAccessUntil: subscriptionAccessUntil(expiresAt),
+      maxSites, annualPriceUsd: 0,
       termsAcceptedAt: now, termsVersion: '2026-1', ownerId: uid, createdAt: now, updatedAt: now
     });
     tx.create(directoryRef, { orgId, name, slug: newSlug, active: true, updatedAt: now });
@@ -228,6 +232,7 @@ export const redeemSubscriptionVoucher = onCall({ region: REGION }, async (reque
     tx.update(voucherRef, { status: 'redeemed', redeemedAt: FieldValue.serverTimestamp() });
     tx.update(orgRef, {
       plan: voucher.plan, subscriptionStatus: 'active', subscriptionExpiresAt: newExpiry,
+      subscriptionAccessUntil: subscriptionAccessUntil(newExpiry),
       maxSites, annualPriceUsd, lastVoucherCode: code, slug: newSlug, accessCode: newAccessCode,
       metricId, updatedAt: FieldValue.serverTimestamp()
     });
