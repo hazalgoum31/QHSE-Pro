@@ -24,7 +24,7 @@ export interface InventoryOptions {
 function assertEmulatorOnly(): void {
   const host = process.env.FIRESTORE_EMULATOR_HOST || '';
   const projectId = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || '';
-  const hostIsLocal = /^(127\\.0\\.0\\.1|localhost):\\d+$/.test(host);
+  const hostIsLocal = /^(127\.0\.0\.1|localhost):\d+$/.test(host);
 
   if (!hostIsLocal || projectId !== EMULATOR_PROJECT_ID) {
     throw new Error(
@@ -113,10 +113,10 @@ async function main(): Promise<void> {
 
   if (args.output) {
     const outputPath = resolve(args.output);
-    writeFileSync(outputPath, json + '\\n', { encoding: 'utf8', flag: 'wx' });
-    process.stdout.write('Read-only inventory report written to ' + outputPath + '\\n');
+    writeFileSync(outputPath, json + '\n', { encoding: 'utf8', flag: 'wx' });
+    process.stdout.write('Read-only inventory report written to ' + outputPath + '\n');
   } else {
-    process.stdout.write(json + '\\n');
+    process.stdout.write(json + '\n');
   }
 }
 
