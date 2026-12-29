@@ -377,7 +377,7 @@ export async function createSelfServiceOrganization(
   _existingProfile?: UserProfile | null
 ): Promise<{ organization: Organization; profile: UserProfile }> {
   const call = httpsCallable<typeof input, { organization: Organization; profile: UserProfile }>(
-    functions,
+    getFunctionsClient(),
     'createSelfServiceOrganization'
   );
   const result = await call(input);

@@ -225,7 +225,7 @@ export const redeemSubscriptionVoucher = onCall({ region: REGION }, async (reque
     const oldDirRef = oldSlug ? db.doc('orgDirectory/' + oldSlug) : null;
     const oldDirSnap = oldDirRef ? await tx.get(oldDirRef) : null;
 
-    tx.update(voucherRef, { status: 'redeemed', redeemedAt: FieldValue.serverTimestamp(), redeemedByUid: uid, redeemedOrgId: orgId });
+    tx.update(voucherRef, { status: 'redeemed', redeemedAt: FieldValue.serverTimestamp() });
     tx.update(orgRef, {
       plan: voucher.plan, subscriptionStatus: 'active', subscriptionExpiresAt: newExpiry,
       maxSites, annualPriceUsd, lastVoucherCode: code, slug: newSlug, accessCode: newAccessCode,

@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, it } from 'vitest';
 import type { RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { deleteDoc, doc, setDoc, updateDoc } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDocs, setDoc, updateDoc } from 'firebase/firestore';
 import {
   assertFails,
+  assertSucceeds,
   authedDb,
   createEmulatorEnv,
   IDENTITIES,
@@ -47,6 +48,7 @@ describe('Phase 1 — Backend-only tenant metrics and subscription vouchers', ()
 
   it('allows Platform Owner to list vouchers but denies direct voucher mutations', async () => {
     const owner = authedDb(testEnv, IDENTITIES.platformOwner);
+    await assertSucceeds(getDocs(collection(owner, 'subscriptionVouchers')));
     await assertFails(setDoc(doc(owner, 'subscriptionVouchers', 'KEY-CLIENT-CREATE'), {
       plan: 'annual',
       maxSites: 5,
