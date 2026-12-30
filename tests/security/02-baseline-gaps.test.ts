@@ -11,6 +11,7 @@ import {
 } from 'firebase/firestore';
 import {
   asFirestore,
+  assertFails,
   assertSucceeds,
   authedDb,
   createEmulatorEnv,
@@ -132,11 +133,11 @@ describe('Phase 0 Baseline — Documented Security Gaps (Expected to Flip to Den
     );
   });
 
-  it('SEC-08 [MEDIUM GAP]: site_manager can currently close an incident in rules despite UI RBAC restriction', async () => {
+  it('SEC-08 [FIXED]: site_manager cannot close an incident', async () => {
     const mgr = authedDb(testEnv, IDENTITIES.orgASiteManager1);
 
-    // BASELINE GAP: rbac.ts restricts canCloseIncident to admin, but rules allow status='closed'
-    await assertSucceeds(
+    // FIXED: only an org admin may set status='closed'
+    await assertFails(
       updateDoc(doc(mgr, 'incidents', IDS.incidentA1), {
         status: 'closed',
         updatedAt: serverTimestamp(),

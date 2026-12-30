@@ -957,6 +957,7 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
+        && (isOrgAdmin(incoming().orgId) || incoming().status != 'closed')
         && hasOrgSiteAccess(incoming().orgId, incoming().siteId);
       allow update: if isValidId(incidentId) && isVerified() && isValidIncident(incoming())
         && incoming().orgId == existing().orgId
@@ -968,6 +969,7 @@ service cloud.firestore {
           isOrgAdmin(existing().orgId) || (
             hasOrgSiteAccess(existing().orgId, existing().siteId)
             && existing().status != 'closed'
+            && incoming().status != 'closed'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'location', 'type', 'title', 'description', 'lostWorkDays',
               'why1', 'why2', 'why3', 'why4', 'why5', 'rootCause', 'immediateAction', 'status', 'updatedAt'
