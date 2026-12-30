@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
 import {
   Activity,
   AlertTriangle,
@@ -28,7 +29,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { auth, googleProvider, isQuotaError, testConnection } from './lib/firebase';
+import { auth, db, googleProvider, isQuotaError, testConnection } from './lib/firebase';
+import { broadcastAuthEvent, subscribeAuthEvents } from './lib/authSync';
 import {
   buildOrgLink,
   createSelfServiceOrganization,
@@ -265,6 +267,7 @@ export default function App() {
   const [activeModule, setActiveModule] = useState<ModuleId>('general_dashboard');
   const [selectedSiteId, setSelectedSiteId] = useState<string>('all');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const isSigningOutRef = useRef(false);
 
   const t = getTranslations(lang);
   const role: UserRole = isAdmin ? 'admin' : 'site_manager';
@@ -481,11 +484,88 @@ export default function App() {
     if (!orgLookupDone) return;
     const unsub = onAuthStateChanged(auth, (user) => {
       setFirebaseUser(user);
-      setAuthError('');
+      if (user) setAuthError('');
       void hydrateUser(user, orgEntry?.orgId || null);
     });
     return unsub;
   }, [orgLookupDone]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const forceSignOut = useCallback(async (reasonText: string, broadcast = true) => {
+    if (isSigningOutRef.current) return;
+    isSigningOutRef.current = true;
+    try {
+      if (broadcast) {
+        broadcastAuthEvent('FORCE_SIGN_OUT', reasonText);
+      }
+      if (auth.currentUser) {
+        await signOut(auth);
+      }
+      setAuthError(reasonText);
+    } finally {
+      isSigningOutRef.current = false;
+    }
+  }, []);
+
+  // Synchronize manual or forced sign-out across open tabs
+  useEffect(() => {
+    return subscribeAuthEvents((reason) => {
+      if (auth.currentUser) {
+        void forceSignOut(reason, false);
+      }
+    });
+  }, [forceSignOut]);
+
+  // Real-time session revocation watcher on the signed-in user's profile
+  useEffect(() => {
+    if (!firebaseUser || !profile || profile.id !== firebaseUser.uid || isPlatformOwner) {
+      return;
+    }
+    const currentRole = profile.role;
+    const currentOrgId = profile.orgId;
+    const userRef = doc(db, 'users', firebaseUser.uid);
+
+    return onSnapshot(
+      userRef,
+      (snap) => {
+        if (!snap.exists()) {
+          const msg =
+            lang === 'ar'
+              ? 'انتهت صلاحية الجلسة أو تم حذف الحساب.'
+              : lang === 'fr'
+                ? 'Votre session a expiré ou votre compte a été supprimé.'
+                : 'Your session expired or your account was removed.';
+          void forceSignOut(msg, true);
+          return;
+        }
+        const data = snap.data() as Partial<UserProfile>;
+        if (data.status === 'suspended') {
+          const msg =
+            lang === 'ar'
+              ? 'تم تعليق صلاحية هذا الحساب من الإدارة. تم تسجيل خروجك تلقائياً.'
+              : lang === 'fr'
+                ? 'Ce compte a été suspendu par l’administration. Déconnexion automatique.'
+                : 'This account was suspended by an administrator. You were signed out.';
+          void forceSignOut(msg, true);
+          return;
+        }
+        if (
+          currentOrgId !== 'unassigned' &&
+          ((data.role && data.role !== currentRole) || (data.orgId && data.orgId !== currentOrgId))
+        ) {
+          const msg =
+            lang === 'ar'
+              ? 'تم تحديث صلاحيات الحساب. يرجى تسجيل الدخول مجدداً.'
+              : lang === 'fr'
+                ? 'Vos autorisations ont été modifiées. Veuillez vous reconnecter.'
+                : 'Your account permissions were updated. Please sign in again.';
+          void forceSignOut(msg, true);
+        }
+      },
+      () => {
+        // Ignore transient offline/permission snapshot errors; Firestore rules remain authoritative
+      }
+    );
+  }, [firebaseUser, profile, isPlatformOwner, lang, forceSignOut]);
 
   const handleOpenOrgByCode = (e: React.FormEvent) => {
     e.preventDefault();
@@ -663,7 +743,15 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    const reason =
+      lang === 'ar'
+        ? 'تم تسجيل الخروج من تبويب آخر.'
+        : lang === 'fr'
+          ? 'Vous avez été déconnecté depuis un autre onglet.'
+          : 'Signed out from another tab.';
+    await forceSignOut(reason, false);
+    broadcastAuthEvent('MANUAL_SIGN_OUT', reason);
+    setAuthError('');
   };
 
   const handleSeedSample = async () => {

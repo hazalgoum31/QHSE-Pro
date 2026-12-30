@@ -5,6 +5,12 @@ import { assertEmulatorOnly } from './emulatorGuard';
 import { BACKFILL_RUNS_COLLECTION } from './executor';
 import { assertAuthorized } from './iam';
 import { buildPreImage } from './inventory';
+import {
+  acquireRunLockInTransaction,
+  releaseRunLockInTransaction,
+  validateInTransaction,
+  type LockTimingPolicy,
+} from './runLock';
 import type {
   BackfillActor,
   BackfillExecutionItem,
@@ -71,6 +77,9 @@ export async function executeRollback(
   runId: string,
   options?: {
     targetOrgIds?: string[];
+    ownerId?: string;
+    timingPolicy?: Partial<LockTimingPolicy>;
+    nowMs?: number;
     projectId?: string;
   }
 ): Promise<ExecuteRollbackResult> {
@@ -84,23 +93,23 @@ export async function executeRollback(
   }
   const runData = runSnap.data() as BackfillRunRecord;
   const rollbackRunId = `rb_${Date.now()}_${randomUUID().slice(0, 8)}`;
+  const ownerId = options?.ownerId ?? `worker_rb_${randomUUID().slice(0, 12)}`;
+
+  const acquired = await acquireRunLockInTransaction(db, {
+    runId,
+    mode: 'ROLLBACK',
+    actor,
+    ownerId,
+    nowMs: options?.nowMs,
+    timingPolicy: options?.timingPolicy,
+    projectId: options?.projectId,
+  });
 
   const itemsSnap = await runRef.collection('items').get();
   const itemOrgIds = itemsSnap.docs.map((d) => d.id);
   const targetOrgIds = options?.targetOrgIds
     ? Array.from(new Set(options.targetOrgIds))
     : Array.from(new Set(itemOrgIds));
-
-  await appendSystemAuditEvent(db, {
-    runId,
-    eventType: 'ROLLBACK_STARTED',
-    actorId: actor.actorId,
-    actorRole: actor.role,
-    manifestHash: runData.manifestHash,
-    targetOrgIds,
-    outcome: 'STARTED',
-    details: { rollbackRunId },
-  });
 
   const results: RollbackItemResult[] = [];
 
@@ -109,7 +118,19 @@ export async function executeRollback(
     const itemRef = runRef.collection('items').doc(orgId);
 
     const itemResult = await db.runTransaction<RollbackItemResult>(async (tx) => {
-      const [orgSnap, itemSnap] = await Promise.all([tx.get(orgRef), tx.get(itemRef)]);
+      const [, orgSnap, itemSnap] = await Promise.all([
+        validateInTransaction(tx, db, {
+          runId,
+          mode: 'ROLLBACK',
+          actor,
+          ownerId,
+          expectedFencingToken: acquired.fencingToken,
+          nowMs: options?.nowMs,
+          timingPolicy: options?.timingPolicy,
+        }),
+        tx.get(orgRef),
+        tx.get(itemRef),
+      ]);
 
       if (!itemSnap.exists) {
         appendAuditEventInTx(db, tx, {
@@ -287,22 +308,40 @@ export async function executeRollback(
   const alreadyRestoredCount = results.filter((r) => r.outcome === 'ALREADY_RESTORED').length;
   const conflictCount = results.filter((r) => r.outcome === 'CONFLICT').length;
 
-  await appendSystemAuditEvent(db, {
+  const afterItemsSnap = await runRef.collection('items').get();
+  const hasRemainingApplied = afterItemsSnap.docs.some((d) => d.data()?.status === 'APPLIED');
+  const nextStatus = conflictCount > 0 || hasRemainingApplied ? 'ROLLBACK_PARTIAL' : 'ROLLBACK_COMPLETED';
+
+  await releaseRunLockInTransaction(db, {
     runId,
-    eventType: 'ROLLBACK_COMPLETED',
-    actorId: actor.actorId,
-    actorRole: actor.role,
-    manifestHash: runData.manifestHash,
-    targetOrgIds,
-    outcome: conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'COMPLETED',
-    details: {
-      rollbackRunId,
-      restoredCount,
-      notAppliedCount,
-      alreadyRestoredCount,
-      conflictCount,
-    },
+    mode: 'ROLLBACK',
+    actor,
+    ownerId,
+    fencingToken: acquired.fencingToken,
+    nextStatus,
+    reason: conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'COMPLETED',
+    nowMs: options?.nowMs,
   });
+
+  if (nextStatus === 'ROLLBACK_PARTIAL') {
+    await appendSystemAuditEvent(db, {
+      runId,
+      eventType: 'ROLLBACK_COMPLETED',
+      actorId: actor.actorId,
+      actorRole: actor.role,
+      manifestHash: runData.manifestHash,
+      targetOrgIds,
+      outcome: conflictCount > 0 ? 'COMPLETED_WITH_CONFLICTS' : 'PARTIAL',
+      details: {
+        rollbackRunId,
+        restoredCount,
+        notAppliedCount,
+        alreadyRestoredCount,
+        conflictCount,
+        fencingToken: acquired.fencingToken,
+      },
+    });
+  }
 
   return {
     runId,

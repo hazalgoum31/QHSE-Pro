@@ -370,6 +370,8 @@ export async function submitAnonymousPollResponse(input: {
   rating?: number;
   comment?: string;
 }): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not authenticated');
   const id = generateDocId('vote');
   const payload: Record<string, unknown> = {
     pollId: input.pollId,
@@ -383,8 +385,13 @@ export async function submitAnonymousPollResponse(input: {
   if (cleanComment.length > 0) {
     payload.comment = cleanComment;
   }
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'platformPollResponses', id), payload);
+  batch.set(doc(db, 'platformPollVotes', input.pollId, 'voters', user.uid), {
+    createdAt: serverTimestamp(),
+  });
   try {
-    await setDoc(doc(db, 'platformPollResponses', id), payload);
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `platformPollResponses/${id}`);
   }

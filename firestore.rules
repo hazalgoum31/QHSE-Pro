@@ -53,17 +53,29 @@ service cloud.firestore {
       return profileExists() && myProfile().status == 'active';
     }
 
+    function isOrgSubscriptionActive(orgId) {
+      return orgId is string
+        && exists(/databases/$(database)/documents/organizations/$(orgId))
+        && get(/databases/$(database)/documents/organizations/$(orgId)).data.subscriptionStatus in ['active', 'trial']
+        && (
+          !('subscriptionExpiresAtTs' in get(/databases/$(database)/documents/organizations/$(orgId)).data) ||
+          get(/databases/$(database)/documents/organizations/$(orgId)).data.subscriptionExpiresAtTs > request.time
+        );
+    }
+
     function isOrgMember(orgId) {
       return hasActiveProfile() &&
         orgId is string &&
-        myProfile().orgId == orgId;
+        myProfile().orgId == orgId &&
+        isOrgSubscriptionActive(orgId);
     }
 
     function isOrgAdmin(orgId) {
       return hasActiveProfile() &&
         orgId is string &&
         myProfile().orgId == orgId &&
-        myProfile().role == 'admin';
+        myProfile().role == 'admin' &&
+        isOrgSubscriptionActive(orgId);
     }
 
     function hasOrgSiteAccess(orgId, siteId) {
@@ -610,46 +622,19 @@ service cloud.firestore {
         existing().adminEmail == request.auth.token.email
       );
       allow list: if false;
-      allow create: if isValidId(orgId) && isVerified() && isValidOrganization(incoming())
-        && incoming().ownerId == request.auth.uid
-        && incoming().adminEmail == request.auth.token.email
-        && incoming().plan == 'trial'
-        && incoming().subscriptionStatus == 'trial'
-        && incoming().maxSites <= 10
-        && !('subscriptionStartsAtTs' in incoming())
-        && !('subscriptionExpiresAtTs' in incoming())
-        && !('subscriptionBackfillVersion' in incoming())
-        && ('termsAcceptedAt' in incoming())
-        && incoming().termsAcceptedAt == request.time
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+      // SEC-04: Self-service trial creation is strictly server-side (Admin SDK) to enforce 120-day expiry
+      allow create: if false;
+      // SEC-02b: Voucher redemption & subscription mutations are strictly server-side (Admin SDK).
+      // Clients may only update profile metadata and rotate secret link credentials.
       allow update: if isValidId(orgId) && isVerified() && isValidOrganization(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().adminEmail == existing().adminEmail
         && incoming().updatedAt == request.time
         && (isOrgAdmin(orgId) || existing().adminEmail == request.auth.token.email)
-        && (
-          // Profile / secret link rotation (subscription fields unchanged)
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'slug', 'accessCode', 'country', 'phone', 'metricId', 'updatedAt'
-          ]) ||
-          // Atomic voucher redemption to activate/renew annual subscription
-          (
-            'lastVoucherCode' in incoming()
-            && !incoming().diff(existing()).affectedKeys().hasAny([
-              'subscriptionStartsAtTs', 'subscriptionExpiresAtTs', 'subscriptionBackfillVersion'
-            ])
-            && isValidId(incoming().lastVoucherCode)
-            && incoming().lastVoucherCode != existing().get('lastVoucherCode', '')
-            && exists(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode))
-            && get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.status == 'available'
-            && getAfter(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.status == 'redeemed'
-            && incoming().plan == get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.plan
-            && incoming().maxSites == get(/databases/$(database)/documents/subscriptionVouchers/$(incoming().lastVoucherCode)).data.maxSites
-            && incoming().subscriptionStatus == 'active'
-          )
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'slug', 'accessCode', 'country', 'phone', 'metricId', 'updatedAt'
+        ]);
       allow delete: if false;
     }
 
@@ -667,30 +652,24 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/organizations/$(existing().orgId)).data.adminEmail == request.auth.token.email;
     }
 
-    // Strictly anonymous metrics (NO name, NO email, NO slug, NO orgId, NO accessCode)
+    // SEC-01: Strictly anonymous metrics — Platform Owner read-only, writes strictly backend Admin SDK
     match /tenantMetrics/{metricId} {
       allow get: if isValidId(metricId) && isPlatformOwner();
       allow list: if isPlatformOwner();
-      allow create: if isValidId(metricId) && isVerified() && isValidTenantMetric(incoming())
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(metricId) && isVerified() && isValidTenantMetric(incoming())
-        && incoming().updatedAt == request.time;
+      allow create: if false;
+      allow update: if false;
       allow delete: if false;
     }
 
-    // Anonymous one-time activation vouchers
+    // SEC-02a & SEC-02b: One-time vouchers — Platform Owner manages lifecycle, redemption strictly backend Admin SDK
     match /subscriptionVouchers/{code} {
-      allow get: if isValidId(code) && isVerified();
+      allow get: if isValidId(code) && isPlatformOwner();
       allow list: if isPlatformOwner();
       allow create: if isValidId(code) && isPlatformOwner() && isValidVoucher(incoming())
         && incoming().status == 'available'
         && !('redeemedAt' in incoming())
         && incoming().createdAt == request.time;
-      allow update: if isValidId(code) && isVerified() && isValidVoucher(incoming())
-        && existing().status == 'available'
-        && incoming().status == 'redeemed'
-        && incoming().redeemedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'redeemedAt']);
+      allow update: if false;
       allow delete: if isValidId(code) && isPlatformOwner() && existing().status == 'available';
     }
 
@@ -720,7 +699,8 @@ service cloud.firestore {
       allow delete: if isValidId(pollId) && isPlatformOwner();
     }
 
-    // Strictly anonymous poll responses (NO uid, NO email, NO orgId, NO slug!)
+    // SEC-09: Strictly anonymous poll responses (NO uid, NO email, NO orgId, NO slug!)
+    // One vote per user enforced atomically via private /platformPollVotes/{pollId}/voters/{uid} marker
     match /platformPollResponses/{responseId} {
       allow get: if isValidId(responseId) && isPlatformOwner();
       allow list: if isPlatformOwner();
@@ -728,19 +708,33 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/platformPolls/$(incoming().pollId))
         && get(/databases/$(database)/documents/platformPolls/$(incoming().pollId)).data.active == true
         && incoming().optionIndex < get(/databases/$(database)/documents/platformPolls/$(incoming().pollId)).data.options.size()
+        && !exists(/databases/$(database)/documents/platformPollVotes/$(incoming().pollId)/voters/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/platformPollVotes/$(incoming().pollId)/voters/$(request.auth.uid))
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isValidId(responseId) && isPlatformOwner();
     }
 
-    // Legacy orgRequests collection: locked down (no PII list by owner; only count if ever needed)
+    // Write-once private vote markers — zero read access (even for Platform Owner) to preserve anonymity
+    match /platformPollVotes/{pollId}/voters/{userId} {
+      allow get: if false;
+      allow list: if false;
+      allow create: if isValidId(pollId) && isValidId(userId) && isVerified()
+        && request.auth.uid == userId
+        && exists(/databases/$(database)/documents/platformPolls/$(pollId))
+        && get(/databases/$(database)/documents/platformPolls/$(pollId)).data.active == true
+        && incoming().keys().hasAll(['createdAt'])
+        && incoming().keys().hasOnly(['createdAt'])
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // SEC-09: Legacy orgRequests collection fully locked down (self-service onboarding replaces it)
     match /orgRequests/{reqId} {
       allow get: if false;
       allow list: if false;
-      allow create: if isValidId(reqId) && isValidOrgRequest(incoming())
-        && incoming().status == 'pending'
-        && !('createdOrgId' in incoming())
-        && incoming().createdAt == request.time;
+      allow create: if false;
       allow update: if false;
       allow delete: if false;
     }
@@ -817,6 +811,7 @@ service cloud.firestore {
       allow get: if isValidId(siteId) && hasOrgSiteAccess(existing().orgId, siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.id in myProfile().siteIds);
       allow create: if isValidId(siteId) && isOrgAdmin(incoming().orgId) && isValidSite(incoming())
         && incoming().ownerId == request.auth.uid
@@ -834,6 +829,7 @@ service cloud.firestore {
       allow get: if isValidId(riskId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(riskId) && isVerified() && isValidRisk(incoming())
         && incoming().ownerId == request.auth.uid
@@ -869,6 +865,7 @@ service cloud.firestore {
       allow get: if isValidId(historyId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(historyId) && isVerified() && isValidRiskHistory(incoming())
         && incoming().ownerId == request.auth.uid
@@ -882,6 +879,7 @@ service cloud.firestore {
       allow get: if isValidId(eqId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(eqId) && isVerified() && isValidFireEquipment(incoming())
         && incoming().ownerId == request.auth.uid
@@ -909,6 +907,7 @@ service cloud.firestore {
       allow get: if isValidId(inspId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(inspId) && isVerified() && isValidFireInspection(incoming())
         && incoming().ownerId == request.auth.uid
@@ -922,6 +921,7 @@ service cloud.firestore {
       allow get: if isValidId(actionId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(actionId) && isVerified() && isValidAction(incoming())
         && incoming().ownerId == request.auth.uid
@@ -952,6 +952,7 @@ service cloud.firestore {
       allow get: if isValidId(incidentId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(incidentId) && isVerified() && isValidIncident(incoming())
         && incoming().ownerId == request.auth.uid
@@ -981,7 +982,7 @@ service cloud.firestore {
 
     match /audits/{auditId} {
       allow get: if isValidId(auditId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(auditId) && isOrgAdmin(incoming().orgId) && isValidAudit(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -998,6 +999,7 @@ service cloud.firestore {
       allow get: if isValidId(planId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(planId) && isVerified() && isValidPlan(incoming())
         && incoming().ownerId == request.auth.uid
@@ -1025,6 +1027,7 @@ service cloud.firestore {
       allow get: if isValidId(drillId) && hasOrgSiteAccess(existing().orgId, existing().siteId);
       allow list: if hasActiveProfile() &&
         resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId) &&
         (myProfile().role == 'admin' || resource.data.siteId in myProfile().siteIds);
       allow create: if isValidId(drillId) && isVerified() && isValidDrill(incoming())
         && incoming().ownerId == request.auth.uid
@@ -1036,7 +1039,7 @@ service cloud.firestore {
 
     match /qualityPdca/{pdcaId} {
       allow get: if isValidId(pdcaId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(pdcaId) && isOrgAdmin(incoming().orgId) && isValidPdca(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -1051,7 +1054,7 @@ service cloud.firestore {
 
     match /swot/{swotId} {
       allow get: if isValidId(swotId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(swotId) && isOrgAdmin(incoming().orgId) && isValidSwot(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -1066,7 +1069,7 @@ service cloud.firestore {
 
     match /ishikawa/{ishikawaId} {
       allow get: if isValidId(ishikawaId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(ishikawaId) && isOrgAdmin(incoming().orgId) && isValidIshikawa(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -1081,7 +1084,7 @@ service cloud.firestore {
 
     match /envMetrics/{metricId} {
       allow get: if isValidId(metricId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(metricId) && isOrgAdmin(incoming().orgId) && isValidEnvMetric(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -1096,7 +1099,7 @@ service cloud.firestore {
 
     match /userInvitations/{invId} {
       allow get: if isValidId(invId) && (isOrgAdmin(existing().orgId) || (isVerified() && existing().email == request.auth.token.email));
-      allow list: if (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId)
+      allow list: if (hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId))
         || (isVerified() && resource.data.email == request.auth.token.email);
       allow create: if isValidId(invId) && isOrgAdmin(incoming().orgId) && isValidInvitation(incoming())
         && incoming().ownerId == request.auth.uid
@@ -1110,7 +1113,7 @@ service cloud.firestore {
 
     match /backups/{backupId} {
       allow get: if isValidId(backupId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(backupId) && isOrgAdmin(incoming().orgId) && isValidBackup(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time;
@@ -1132,7 +1135,7 @@ service cloud.firestore {
 
     match /activityLog/{logId} {
       allow get: if isValidId(logId) && isOrgAdmin(existing().orgId);
-      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId;
+      allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(logId) && isVerified() && isValidActivityLog(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time

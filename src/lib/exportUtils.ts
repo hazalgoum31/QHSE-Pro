@@ -1,5 +1,6 @@
 function escapeCsvCell(val: unknown): string {
-  const s = val === null || val === undefined ? '' : String(val);
+  const raw = val === null || val === undefined ? '' : String(val);
+  const s = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   if (s.includes('"') || s.includes(',') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }

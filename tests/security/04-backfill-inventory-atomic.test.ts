@@ -13,6 +13,7 @@ import {
   getEmulatorAdminDb,
   type BackfillActor,
 } from '../../server/backfill';
+import { redeemSubscriptionVoucherAtomic } from '../../server/billing';
 import {
   assertFails,
   assertSucceeds,
@@ -310,13 +311,13 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
     expect(orgBData.subscriptionBackfillVersion).toBeUndefined();
   });
 
-  it('COMPATIBILITY: backfilled org admin can still rotate link & redeem voucher via client SDK, but cannot forge backfill fields', async () => {
+  it('COMPATIBILITY: backfilled org admin can rotate profile/link via client SDK, client billing writes fail, and server voucher redemption succeeds', async () => {
     const snapshot = await createInventoryPreview(adminDb, PREVIEW_ACTOR, { pageSize: 10 });
     await executeBackfill(adminDb, MIGRATION_ACTOR, snapshot, { runId: 'run-compat-01' });
 
     const adminA = authedDb(testEnv, IDENTITIES.orgAAdmin);
 
-    // Profile / slug rotation remains compatible
+    // Profile / slug rotation remains compatible via client SDK
     await assertSucceeds(
       updateDoc(doc(adminA, 'organizations', IDS.orgA), {
         name: 'Alpha Industrial Renamed',
@@ -324,7 +325,7 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
       })
     );
 
-    // Voucher redemption remains compatible on backfilled org
+    // Direct Client SDK voucher redemption is blocked (SEC-02b)
     const batch = writeBatch(adminA);
     batch.update(doc(adminA, 'subscriptionVouchers', IDS.voucherAvail), {
       status: 'redeemed',
@@ -339,7 +340,33 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
       lastVoucherCode: IDS.voucherAvail,
       updatedAt: serverTimestamp(),
     });
-    await assertSucceeds(batch.commit());
+    await assertFails(batch.commit());
+
+    // Trusted server-side voucher redemption succeeds seamlessly on backfilled org
+    const fixedNowMs = Date.parse('2026-12-30T00:00:00.000Z');
+    const redeemed = await redeemSubscriptionVoucherAtomic(
+      adminDb,
+      {
+        uid: IDENTITIES.orgAAdmin.uid,
+        email: IDENTITIES.orgAAdmin.email,
+        emailVerified: true,
+      },
+      { orgId: IDS.orgA, rawCode: IDS.voucherAvail },
+      { nowMs: fixedNowMs }
+    );
+    expect(redeemed.plan).toBe('annual');
+    expect(redeemed.maxSites).toBe(25);
+    expect(redeemed.annualPriceUsd).toBe(900);
+
+    const orgAData = (await adminDb.collection('organizations').doc(IDS.orgA).get()).data()!;
+    expect(orgAData.subscriptionExpiresAtTs).toBeInstanceOf(Timestamp);
+    expect(orgAData.subscriptionExpiresAt).toBe(redeemed.newExpiry);
+
+    const metricData = (
+      await adminDb.collection('tenantMetrics').doc(redeemed.metricId).get()
+    ).data()!;
+    expect(metricData.expiresAt).toBe(redeemed.newExpiry);
+    expect(metricData.annualPriceUsd).toBe(900);
 
     // Client SDK CANNOT tamper with subscriptionExpiresAtTs or subscriptionBackfillVersion directly
     await assertFails(
@@ -349,7 +376,7 @@ describe('Stage 8 Remediation — BF-02 (Inventory Consistency) & AT-01 (Admin S
       })
     );
 
-    // Un-backfilled legacy trial creation remains compatible, but cannot forge backfill fields
+    // Direct Client SDK trial creation is blocked (SEC-04)
     const outsider = authedDb(testEnv, IDENTITIES.outsiderVerified);
     await assertFails(
       setDoc(doc(outsider, 'organizations', 'org-forged-ts'), {

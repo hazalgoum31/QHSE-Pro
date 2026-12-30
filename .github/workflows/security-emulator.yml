@@ -16,25 +16,58 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: security-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   emulator-security-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       GCLOUD_PROJECT: demo-qhse-pro-security-test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Guard against committed Firebase/GCP service account files and private keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          FOUND=0
+          if grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=security-emulator.yml '"type"[[:space:]]*:[[:space:]]*"service_account"|-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' .; then
+            echo "::error::Found embedded private key or GCP service account JSON content."
+            FOUND=1
+          fi
+          if git ls-files | grep -iE '(service[-_]?account.*\.json$|firebase-adminsdk.*\.json$|\.pem$|\.p12$|\.key$)'; then
+            echo "::error::Found tracked credential or key files in Git."
+            FOUND=1
+          fi
+          if [ "$FOUND" -ne 0 ]; then
+            exit 1
+          fi
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'npm'
 
       - name: Setup Java 21 for Firestore Emulator
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
+
+      - name: Cache Firebase Emulator binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/firebase
+            ~/.config/configstore
+          key: ${{ runner.os }}-firebase-emulator-${{ hashFiles('firebase.json', 'package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-firebase-emulator-
 
       - name: Install project dependencies & Firebase CLI
         run: |

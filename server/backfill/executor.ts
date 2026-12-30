@@ -8,6 +8,14 @@ import {
   buildPreImage,
   verifyManifestHash,
 } from './inventory';
+import {
+  acquireRunLockInTransaction,
+  createBackfillRunInTransaction,
+  releaseRunLockInTransaction,
+  RunLockError,
+  validateInTransaction,
+  type LockTimingPolicy,
+} from './runLock';
 import type {
   BackfillActor,
   BackfillExecutionItem,
@@ -19,6 +27,13 @@ import type {
   InventorySnapshot,
   StopPolicyConfig,
 } from './types';
+
+interface ActiveLockContext {
+  ownerId: string;
+  fencingToken: number;
+  nowMs?: number;
+  timingPolicy?: Partial<LockTimingPolicy>;
+}
 
 export const BACKFILL_RUNS_COLLECTION = 'backfillRuns';
 
@@ -82,6 +97,7 @@ async function processSingleOrgAtomic(
   manifestHash: string,
   actor: BackfillActor,
   entry: InventoryEntry,
+  lockCtx: ActiveLockContext,
   options: {
     allowRetryFailed?: boolean;
     skipExistingConflict?: boolean;
@@ -97,7 +113,20 @@ async function processSingleOrgAtomic(
     }
 
     return await db.runTransaction<SingleOrgOutcome>(async (tx) => {
-      const [orgSnap, itemSnap] = await Promise.all([tx.get(orgRef), tx.get(itemRef)]);
+      // Section 3 invariant: validate active lock, ownerId, mode, and fencingToken inside the transaction
+      const [, orgSnap, itemSnap] = await Promise.all([
+        validateInTransaction(tx, db, {
+          runId,
+          mode: 'BACKFILL',
+          actor,
+          ownerId: lockCtx.ownerId,
+          expectedFencingToken: lockCtx.fencingToken,
+          nowMs: lockCtx.nowMs,
+          timingPolicy: lockCtx.timingPolicy,
+        }),
+        tx.get(orgRef),
+        tx.get(itemRef),
+      ]);
 
       if (itemSnap.exists) {
         const existingItem = itemSnap.data() as BackfillExecutionItem;
@@ -252,9 +281,24 @@ async function processSingleOrgAtomic(
       return { outcome: 'APPLIED' };
     });
   } catch (err) {
+    // Never mask stale-lock / fencing-token rejections as retryable org failures
+    if (err instanceof RunLockError) {
+      throw err;
+    }
     const message = err instanceof Error ? err.message : String(err);
     await db.runTransaction(async (tx) => {
-      const existing = await tx.get(itemRef);
+      const [, existing] = await Promise.all([
+        validateInTransaction(tx, db, {
+          runId,
+          mode: 'BACKFILL',
+          actor,
+          ownerId: lockCtx.ownerId,
+          expectedFencingToken: lockCtx.fencingToken,
+          nowMs: lockCtx.nowMs,
+          timingPolicy: lockCtx.timingPolicy,
+        }),
+        tx.get(itemRef),
+      ]);
       if (!existing.exists || existing.data()?.status !== 'APPLIED') {
         const failedItem: BackfillExecutionItem = {
           runId,
@@ -291,6 +335,7 @@ async function runBatchedEntries(
   actor: BackfillActor,
   eligibleEntries: InventoryEntry[],
   policy: StopPolicyConfig,
+  lockCtx: ActiveLockContext,
   options: {
     allowRetryFailed?: boolean;
     skipExistingConflict?: boolean;
@@ -320,7 +365,7 @@ async function runBatchedEntries(
 
     for (const entry of batch) {
       touchedSet.add(entry.orgId);
-      const res = await processSingleOrgAtomic(db, runId, manifestHash, actor, entry, options);
+      const res = await processSingleOrgAtomic(db, runId, manifestHash, actor, entry, lockCtx, options);
 
       if (res.outcome === 'APPLIED') {
         appliedOrgIds.push(entry.orgId);
@@ -363,29 +408,25 @@ async function runBatchedEntries(
   const nowIso = new Date().toISOString();
 
   await db.runTransaction(async (tx) => {
-    const snap = await tx.get(runRef);
-    const prev = snap.data() as BackfillRunRecord;
+    const { runData: prev } = await validateInTransaction(tx, db, {
+      runId,
+      mode: 'BACKFILL',
+      actor,
+      ownerId: lockCtx.ownerId,
+      expectedFencingToken: lockCtx.fencingToken,
+      nowMs: lockCtx.nowMs,
+      timingPolicy: lockCtx.timingPolicy,
+    });
     const mergedProcessed = Array.from(
       new Set([...(prev.processedOrgIds ?? []), ...Array.from(touchedSet)])
     );
 
-    const transition = {
-      fromStatus: prev.status,
-      toStatus: finalStatus,
-      reason: stopReason ?? 'ALL_BATCHES_PROCESSED',
-      actorId: actor.actorId,
-      actorRole: actor.role,
-      timestampIso: nowIso,
-    };
-
     const runUpdate: Record<string, unknown> = {
-      status: finalStatus,
       appliedCount: (prev.appliedCount ?? 0) + appliedOrgIds.length,
       skippedIdempotentCount: (prev.skippedIdempotentCount ?? 0) + skippedIdempotentOrgIds.length,
       conflictCount: (prev.conflictCount ?? 0) + conflictedOrgIds.length,
       failedCount: (prev.failedCount ?? 0) + failedOrgIds.length,
       processedOrgIds: mergedProcessed,
-      stateHistory: [...(prev.stateHistory ?? []), transition],
       updatedAtIso: nowIso,
     };
     if (stopReason) {
@@ -395,24 +436,37 @@ async function runBatchedEntries(
 
     tx.update(runRef, runUpdate);
 
-    appendAuditEventInTx(db, tx, {
-      runId,
-      eventType: stopReason ? 'RUN_STOPPED' : 'RUN_COMPLETED',
-      actorId: actor.actorId,
-      actorRole: actor.role,
-      manifestHash,
-      targetOrgIds: eligibleEntries.map((e) => e.orgId),
-      outcome: finalStatus,
-      details: {
-        stopReason,
-        stoppedAtOrgId,
-        appliedCount: appliedOrgIds.length,
-        skippedIdempotentCount: skippedIdempotentOrgIds.length,
-        conflictCount: conflictedOrgIds.length,
-        failedCount: failedOrgIds.length,
-        untouchedCount: untouchedOrgIds.length,
-      },
-    });
+    if (stopReason) {
+      appendAuditEventInTx(db, tx, {
+        runId,
+        eventType: 'RUN_STOPPED',
+        actorId: actor.actorId,
+        actorRole: actor.role,
+        manifestHash,
+        targetOrgIds: eligibleEntries.map((e) => e.orgId),
+        outcome: finalStatus,
+        details: {
+          stopReason,
+          stoppedAtOrgId,
+          appliedCount: appliedOrgIds.length,
+          skippedIdempotentCount: skippedIdempotentOrgIds.length,
+          conflictCount: conflictedOrgIds.length,
+          failedCount: failedOrgIds.length,
+          untouchedCount: untouchedOrgIds.length,
+        },
+      });
+    }
+  });
+
+  await releaseRunLockInTransaction(db, {
+    runId,
+    mode: 'BACKFILL',
+    actor,
+    ownerId: lockCtx.ownerId,
+    fencingToken: lockCtx.fencingToken,
+    nextStatus: finalStatus,
+    reason: stopReason ?? 'ALL_BATCHES_PROCESSED',
+    nowMs: lockCtx.nowMs,
   });
 
   return {
@@ -440,7 +494,10 @@ export async function executeBackfill(
   snapshot: InventorySnapshot,
   options?: {
     runId?: string;
+    ownerId?: string;
     stopPolicy?: Partial<StopPolicyConfig>;
+    timingPolicy?: Partial<LockTimingPolicy>;
+    nowMs?: number;
     hooks?: ExecutionHooks;
     projectId?: string;
   }
@@ -449,27 +506,45 @@ export async function executeBackfill(
   assertAuthorized(actor, 'migration:execute');
 
   const runId = options?.runId ?? `run_${Date.now()}_${randomUUID().slice(0, 8)}`;
+  const ownerId = options?.ownerId ?? `worker_bf_${randomUUID().slice(0, 12)}`;
   await assertAndLockConsistentManifest(db, actor, snapshot, runId);
 
   const policy: StopPolicyConfig = { ...DEFAULT_STOP_POLICY, ...options?.stopPolicy };
   const eligibleEntries = snapshot.entries.filter((e) => e.eligible);
   const runRef = db.collection(BACKFILL_RUNS_COLLECTION).doc(runId);
-  const nowIso = new Date().toISOString();
 
-  // Check for idempotent replay or invalid existing state
-  const replayOutcome = await db.runTransaction<{
-    mode: 'START' | 'ALREADY_COMPLETED';
-    existingRun?: BackfillRunRecord;
-  }>(async (tx) => {
-    const existingSnap = await tx.get(runRef);
-    if (existingSnap.exists) {
-      const existing = existingSnap.data() as BackfillRunRecord;
-      if (existing.manifestHash !== snapshot.manifestHash) {
+  let createdFencingToken: number;
+  try {
+    const created = await createBackfillRunInTransaction(db, {
+      runId,
+      manifestHash: snapshot.manifestHash,
+      snapshotId: snapshot.snapshotId,
+      eligibleEntries,
+      actor,
+      ownerId,
+      mode: 'BACKFILL',
+      nowMs: options?.nowMs,
+      timingPolicy: options?.timingPolicy,
+      projectId: options?.projectId,
+    });
+    createdFencingToken = created.fencingToken;
+  } catch (err) {
+    if (!(err instanceof RunLockError) || err.code !== 'RUN_ALREADY_EXISTS') {
+      throw err;
+    }
+
+    const existing = await db.runTransaction<{ existingRun: BackfillRunRecord }>(async (tx) => {
+      const existingSnap = await tx.get(runRef);
+      if (!existingSnap.exists) {
+        throw err;
+      }
+      const runData = existingSnap.data() as BackfillRunRecord;
+      if (runData.manifestHash !== snapshot.manifestHash) {
         throw new BackfillRunStateError(
           `MANIFEST_MISMATCH: Run "${runId}" already exists with a different manifestHash.`
         );
       }
-      if (existing.status === 'COMPLETED') {
+      if (runData.status === 'COMPLETED') {
         appendAuditEventInTx(db, tx, {
           runId,
           eventType: 'ORG_SKIPPED_IDEMPOTENT',
@@ -478,93 +553,65 @@ export async function executeBackfill(
           manifestHash: snapshot.manifestHash,
           outcome: 'RUN_ALREADY_COMPLETED_IDEMPOTENT',
         });
-        return { mode: 'ALREADY_COMPLETED', existingRun: existing };
+        return { existingRun: runData };
       }
-      if (existing.status === 'STOPPED' || existing.status === 'FAILED') {
+      if (runData.status === 'STOPPED' || runData.status === 'FAILED') {
         throw new BackfillRunStateError(
-          `RUN_REQUIRES_RESUME: Run "${runId}" is in "${existing.status}" state; use resumeBackfill().`
+          `RUN_REQUIRES_RESUME: Run "${runId}" is in "${runData.status}" state; use resumeBackfill().`
         );
       }
       throw new BackfillRunStateError(
-        `RUN_STATE_CONFLICT: Run "${runId}" is currently "${existing.status}".`
+        `RUN_STATE_CONFLICT: Run "${runId}" is currently "${runData.status}".`
       );
-    }
-
-    const newRun: BackfillRunRecord & { eligibleEntries: InventoryEntry[] } = {
-      runId,
-      manifestHash: snapshot.manifestHash,
-      snapshotId: snapshot.snapshotId,
-      status: 'RUNNING',
-      actorId: actor.actorId,
-      actorRole: actor.role,
-      totalEligible: eligibleEntries.length,
-      appliedCount: 0,
-      skippedIdempotentCount: 0,
-      conflictCount: 0,
-      failedCount: 0,
-      processedOrgIds: [],
-      eligibleEntries,
-      stateHistory: [
-        {
-          fromStatus: 'NONE',
-          toStatus: 'RUNNING',
-          reason: 'INITIAL_EXECUTION',
-          actorId: actor.actorId,
-          actorRole: actor.role,
-          timestampIso: nowIso,
-        },
-      ],
-      createdAtIso: nowIso,
-      updatedAtIso: nowIso,
-    };
-
-    tx.create(runRef, newRun);
-    appendAuditEventInTx(db, tx, {
-      runId,
-      eventType: 'RUN_STARTED',
-      actorId: actor.actorId,
-      actorRole: actor.role,
-      manifestHash: snapshot.manifestHash,
-      targetOrgIds: eligibleEntries.map((e) => e.orgId),
-      outcome: 'RUNNING',
-      details: { totalEligible: eligibleEntries.length, batchSize: policy.batchSize },
     });
 
-    return { mode: 'START' };
-  });
-
-  if (replayOutcome.mode === 'ALREADY_COMPLETED') {
-    const existing = replayOutcome.existingRun!;
     return {
       runId,
-      manifestHash: existing.manifestHash,
+      manifestHash: existing.existingRun.manifestHash,
       status: 'COMPLETED',
       alreadyCompleted: true,
       appliedOrgIds: [],
-      skippedIdempotentOrgIds: existing.processedOrgIds,
+      skippedIdempotentOrgIds: existing.existingRun.processedOrgIds,
       conflictedOrgIds: [],
       failedOrgIds: [],
       untouchedOrgIds: [],
     };
   }
 
-  return runBatchedEntries(db, runId, snapshot.manifestHash, actor, eligibleEntries, policy, {
-    allowRetryFailed: false,
-    skipExistingConflict: false,
-    hooks: options?.hooks,
-  });
+  return runBatchedEntries(
+    db,
+    runId,
+    snapshot.manifestHash,
+    actor,
+    eligibleEntries,
+    policy,
+    {
+      ownerId,
+      fencingToken: createdFencingToken,
+      nowMs: options?.nowMs,
+      timingPolicy: options?.timingPolicy,
+    },
+    {
+      allowRetryFailed: false,
+      skipExistingConflict: false,
+      hooks: options?.hooks,
+    }
+  );
 }
 
 /**
- * REC-01: Resume a STOPPED or FAILED run while strictly preventing re-execution
- * of previously committed (APPLIED) batches/organizations.
+ * REC-01: Resume a STOPPED or FAILED run via central runLock while strictly preventing
+ * re-execution of previously committed (APPLIED) batches/organizations.
  */
 export async function resumeBackfill(
   db: Firestore,
   actor: BackfillActor,
   runId: string,
   options?: {
+    ownerId?: string;
     stopPolicy?: Partial<StopPolicyConfig>;
+    timingPolicy?: Partial<LockTimingPolicy>;
+    nowMs?: number;
     skipExistingConflict?: boolean;
     hooks?: ExecutionHooks;
     projectId?: string;
@@ -573,67 +620,76 @@ export async function resumeBackfill(
   assertEmulatorOnly(options?.projectId);
   assertAuthorized(actor, 'migration:resume');
 
+  const ownerId = options?.ownerId ?? `worker_bf_resume_${randomUUID().slice(0, 12)}`;
   const runRef = db.collection(BACKFILL_RUNS_COLLECTION).doc(runId);
   const policy: StopPolicyConfig = { ...DEFAULT_STOP_POLICY, ...options?.stopPolicy };
-  const nowIso = new Date().toISOString();
+
+  const preSnap = await runRef.get();
+  if (!preSnap.exists) {
+    throw new BackfillRunStateError(`RUN_NOT_FOUND: Backfill run "${runId}" does not exist.`);
+  }
+  const preData = preSnap.data() as BackfillRunRecord & { eligibleEntries: InventoryEntry[] };
+  if (preData.status !== 'STOPPED' && preData.status !== 'FAILED') {
+    throw new BackfillRunStateError(
+      `RESUME_DENIED: Run "${runId}" has status "${preData.status}". Only STOPPED or FAILED runs can be resumed.`
+    );
+  }
+
+  const tempSnapshot: InventorySnapshot = {
+    snapshotId: preData.snapshotId,
+    manifestHash: preData.manifestHash,
+    pageSize: 1,
+    pageCount: 1,
+    totalScanned: preData.eligibleEntries.length,
+    eligibleCount: preData.eligibleEntries.length,
+    skippedCount: 0,
+    consistent: true,
+    driftDetected: false,
+    driftDetails: [],
+    entries: preData.eligibleEntries,
+    createdAtIso: preData.createdAtIso,
+    createdBy: preData.actorId,
+  };
+  if (!verifyManifestHash(tempSnapshot)) {
+    await appendSystemAuditEvent(db, {
+      runId,
+      eventType: 'INVENTORY_INCONSISTENT',
+      actorId: actor.actorId,
+      actorRole: actor.role,
+      manifestHash: preData.manifestHash,
+      outcome: 'RESUME_REJECTED_HASH_MISMATCH',
+    });
+    throw new BackfillRunStateError('MANIFEST_TAMPERED: Stored manifest entries failed hash check.');
+  }
+
+  const acquired = await acquireRunLockInTransaction(db, {
+    runId,
+    mode: 'BACKFILL',
+    actor,
+    ownerId,
+    nowMs: options?.nowMs,
+    timingPolicy: options?.timingPolicy,
+    projectId: options?.projectId,
+  });
 
   const { manifestHash, eligibleEntries } = await db.runTransaction<{
     manifestHash: string;
     eligibleEntries: InventoryEntry[];
   }>(async (tx) => {
-    const snap = await tx.get(runRef);
-    if (!snap.exists) {
-      throw new BackfillRunStateError(`RUN_NOT_FOUND: Backfill run "${runId}" does not exist.`);
-    }
-    const runData = snap.data() as BackfillRunRecord & { eligibleEntries: InventoryEntry[] };
-    if (runData.status !== 'STOPPED' && runData.status !== 'FAILED') {
-      throw new BackfillRunStateError(
-        `RESUME_DENIED: Run "${runId}" has status "${runData.status}". Only STOPPED or FAILED runs can be resumed.`
-      );
-    }
-
-    const tempSnapshot: InventorySnapshot = {
-      snapshotId: runData.snapshotId,
-      manifestHash: runData.manifestHash,
-      pageSize: 1,
-      pageCount: 1,
-      totalScanned: runData.eligibleEntries.length,
-      eligibleCount: runData.eligibleEntries.length,
-      skippedCount: 0,
-      consistent: true,
-      driftDetected: false,
-      driftDetails: [],
-      entries: runData.eligibleEntries,
-      createdAtIso: runData.createdAtIso,
-      createdBy: runData.actorId,
-    };
-    if (!verifyManifestHash(tempSnapshot)) {
-      await appendSystemAuditEvent(db, {
-        runId,
-        eventType: 'INVENTORY_INCONSISTENT',
-        actorId: actor.actorId,
-        actorRole: actor.role,
-        manifestHash: runData.manifestHash,
-        outcome: 'RESUME_REJECTED_HASH_MISMATCH',
-      });
-      throw new BackfillRunStateError('MANIFEST_TAMPERED: Stored manifest entries failed hash check.');
-    }
-
-    const transition = {
-      fromStatus: runData.status,
-      toStatus: 'RUNNING' as const,
-      reason: 'RESUMED_AFTER_STOP',
-      actorId: actor.actorId,
-      actorRole: actor.role,
-      timestampIso: nowIso,
-    };
+    const { runData } = await validateInTransaction(tx, db, {
+      runId,
+      mode: 'BACKFILL',
+      actor,
+      ownerId,
+      expectedFencingToken: acquired.fencingToken,
+      nowMs: options?.nowMs,
+      timingPolicy: options?.timingPolicy,
+    });
 
     tx.update(runRef, {
-      status: 'RUNNING',
       stopReason: FieldValue.delete(),
       stoppedAtOrgId: FieldValue.delete(),
-      stateHistory: [...(runData.stateHistory ?? []), transition],
-      updatedAtIso: nowIso,
+      updatedAtIso: new Date(options?.nowMs ?? Date.now()).toISOString(),
     });
 
     appendAuditEventInTx(db, tx, {
@@ -643,7 +699,12 @@ export async function resumeBackfill(
       actorRole: actor.role,
       manifestHash: runData.manifestHash,
       outcome: 'RESUMED',
-      details: { previousStatus: runData.status, previousStopReason: runData.stopReason },
+      details: {
+        previousStatus: preData.status,
+        previousStopReason: preData.stopReason,
+        fencingToken: acquired.fencingToken,
+        ownerId,
+      },
     });
 
     return {
@@ -652,9 +713,23 @@ export async function resumeBackfill(
     };
   });
 
-  return runBatchedEntries(db, runId, manifestHash, actor, eligibleEntries, policy, {
-    allowRetryFailed: true,
-    skipExistingConflict: options?.skipExistingConflict ?? true,
-    hooks: options?.hooks,
-  });
+  return runBatchedEntries(
+    db,
+    runId,
+    manifestHash,
+    actor,
+    eligibleEntries,
+    policy,
+    {
+      ownerId,
+      fencingToken: acquired.fencingToken,
+      nowMs: options?.nowMs,
+      timingPolicy: options?.timingPolicy,
+    },
+    {
+      allowRetryFailed: true,
+      skipExistingConflict: options?.skipExistingConflict ?? true,
+      hooks: options?.hooks,
+    }
+  );
 }
