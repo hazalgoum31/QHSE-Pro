@@ -1,46 +1,41 @@
-name: Security & Rules Emulator Gate
+name: Security Emulator & Billing Verification
 
 on:
-  push:
-    branches:
-      - main
-      - qhse-pro-development
-      - qhse-pro-merge-validation
   pull_request:
-    branches:
-      - main
-      - qhse-pro-development
-      - qhse-pro-merge-validation
+    branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 concurrency:
   group: security-emulator-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
-  emulator-security-tests:
+  security-and-billing:
+    name: Rules, HTTP Billing & Emulator Concurrency
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GCLOUD_PROJECT: demo-qhse-pro-security-test
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        shell: bash
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Guard against committed Firebase/GCP service account files and private keys
-        shell: bash
+      - name: Guard against leaked credentials and private keys
         run: |
           set -euo pipefail
           FOUND=0
-          if grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=security-emulator.yml '"type"[[:space:]]*:[[:space:]]*"service_account"|-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' .; then
-            echo "::error::Found embedded private key or GCP service account JSON content."
+          if git ls-files | grep -iE '(^|/)(service[-_]?account.*\.json|firebase-adminsdk.*\.json|.*\.pem|.*\.p12|.*\.key)$'; then
+            echo "ERROR: Sensitive key or service account file tracked in git."
             FOUND=1
           fi
-          if git ls-files | grep -iE '(service[-_]?account.*\.json$|firebase-adminsdk.*\.json$|\.pem$|\.p12$|\.key$)'; then
-            echo "::error::Found tracked credential or key files in Git."
+          if grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=security-emulator.yml '"type"[[:space:]]*:[[:space:]]*"service_account"|-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' .; then
+            echo "ERROR: Embedded private key or service account JSON content detected."
             FOUND=1
           fi
           if [ "$FOUND" -ne 0 ]; then
@@ -50,14 +45,14 @@ jobs:
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22'
           cache: 'npm'
 
-      - name: Setup Java 21 for Firestore Emulator
+      - name: Setup Java 21 for Firebase Emulators
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 21
+          distribution: 'temurin'
+          java-version: '21'
 
       - name: Cache Firebase Emulator binaries
         uses: actions/cache@v4
@@ -69,26 +64,32 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-firebase-emulator-
 
-      - name: Install project dependencies & Firebase CLI
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify production dependencies
+        run: node scripts/verify-deps.mjs
+
+      - name: Lint Firestore rules, TypeScript & build
         run: |
-          npm ci --no-audit --no-fund
-          npm install -g firebase-tools
+          npm run lint:rules
+          npm run lint
+          npm run build
 
-      - name: Lint Firestore Security Rules
-        run: npm run lint:rules
-
-      - name: TypeScript typecheck
-        run: npm run lint
-
-      - name: Run Firestore Emulator Security Tests (including Central Run-Lock Service)
+      - name: Build billing server (if tsconfig.server.json exists)
         run: |
-          mkdir -p reports
-          firebase emulators:exec --project demo-qhse-pro-security-test --only firestore "npx vitest run --reporter=verbose --reporter=junit --outputFile=reports/security-emulator-results.xml"
+          if [ -f tsconfig.server.json ]; then
+            npx tsc -p tsconfig.server.json
+          fi
 
-      - name: Upload Security Test Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: security-emulator-report
-          path: reports/security-emulator-results.xml
-          if-no-files-found: warn
+      - name: Run billing HTTP tests
+        env:
+          ALLOWED_ORIGINS: https://qhse-pro.example.com
+        run: npm run test:billing:http
+
+      - name: Run Firestore emulator rules & concurrency suite
+        env:
+          GCLOUD_PROJECT: demo-qhse-pro-security-test
+          FIREBASE_PROJECT_ID: demo-qhse-pro-security-test
+          ALLOWED_ORIGINS: https://qhse-pro.example.com
+        run: npm run test:security:emulator
