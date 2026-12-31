@@ -191,10 +191,31 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isOptPollOptions(data, key, expectedSize) {
+      return !(key in data) || (
+        data[key] is list
+        && data[key].size() == expectedSize
+        && (data[key].size() < 1 || isStr(data[key][0], 0, 80))
+        && (data[key].size() < 2 || isStr(data[key][1], 0, 80))
+        && (data[key].size() < 3 || isStr(data[key][2], 0, 80))
+        && (data[key].size() < 4 || isStr(data[key][3], 0, 80))
+        && (data[key].size() < 5 || isStr(data[key][4], 0, 80))
+        && (data[key].size() < 6 || isStr(data[key][5], 0, 80))
+      );
+    }
+
     function isValidPlatformPoll(data) {
       return data.keys().hasAll(['question', 'options', 'allowRating', 'allowComment', 'active', 'publishedAt', 'ownerId', 'createdAt'])
-        && data.keys().hasOnly(['question', 'options', 'allowRating', 'allowComment', 'active', 'publishedAt', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly([
+          'question', 'options',
+          'questionAr', 'questionFr', 'questionEn',
+          'optionsAr', 'optionsFr', 'optionsEn',
+          'allowRating', 'allowComment', 'active', 'publishedAt', 'ownerId', 'createdAt'
+        ])
         && isStr(data.question, 3, 220)
+        && isOptStr(data, 'questionAr', 220)
+        && isOptStr(data, 'questionFr', 220)
+        && isOptStr(data, 'questionEn', 220)
         && data.options is list && data.options.size() >= 2 && data.options.size() <= 6
         && isStr(data.options[0], 1, 80)
         && isStr(data.options[1], 1, 80)
@@ -202,6 +223,9 @@ service cloud.firestore {
         && (data.options.size() < 4 || isStr(data.options[3], 1, 80))
         && (data.options.size() < 5 || isStr(data.options[4], 1, 80))
         && (data.options.size() < 6 || isStr(data.options[5], 1, 80))
+        && isOptPollOptions(data, 'optionsAr', data.options.size())
+        && isOptPollOptions(data, 'optionsFr', data.options.size())
+        && isOptPollOptions(data, 'optionsEn', data.options.size())
         && data.allowRating is bool
         && data.allowComment is bool
         && data.active is bool

@@ -46,6 +46,11 @@ import {
   submitAnonymousPollResponse,
 } from './lib/firestoreService';
 import { getTranslations } from './lib/i18n';
+import {
+  getLocalizedPollOptions,
+  getLocalizedPollQuestion,
+  hasPollTranslation,
+} from './lib/pollLocalization';
 import { canAccessModule, getDaysUntilExpiry, isExpiringSoon, isSubscriptionActive } from './lib/rbac';
 import type {
   Lang,
@@ -1682,6 +1687,9 @@ export default function App() {
               {platformPolls.map((poll) => {
                 const alreadyVoted = votedPollIds.includes(poll.id);
                 const draft = pollDrafts[poll.id] || { optionIndex: -1, rating: 0, comment: '' };
+                const localizedQuestion = getLocalizedPollQuestion(poll, lang);
+                const localizedOptions = getLocalizedPollOptions(poll, lang);
+                const isTranslated = hasPollTranslation(poll, lang);
                 return (
                   <div
                     key={poll.id}
@@ -1689,8 +1697,17 @@ export default function App() {
                   >
                     <div className="space-y-1">
                       <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {poll.question}
+                        {localizedQuestion}
                       </h4>
+                      {!isTranslated && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                          {lang === 'fr'
+                            ? 'Ce sondage n’a pas encore été traduit en français — texte d’origine affiché.'
+                            : lang === 'en'
+                              ? 'This poll has not been translated into English yet — showing original text.'
+                              : 'لم تتم ترجمة هذا الاستطلاع إلى العربية بعد — يتم عرض النص الأصلي.'}
+                        </p>
+                      )}
                       <p className="text-xs text-slate-500">
                         {lang === 'ar'
                           ? 'لا يُرسل اسم مؤسستك أو بريدك الإلكتروني أو رابطك أبداً.'
@@ -1712,7 +1729,7 @@ export default function App() {
                     ) : (
                       <div className="space-y-3">
                         <div className="space-y-1.5">
-                          {poll.options.map((opt, idx) => (
+                          {localizedOptions.map((opt, idx) => (
                             <label
                               key={idx}
                               className={`flex items-center gap-2.5 px-3 py-2 rounded-lg border text-xs cursor-pointer transition-colors ${

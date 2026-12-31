@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Doughnut } from 'react-chartjs-2';
-import { Check, Copy, Download, KeyRound, Lock, Megaphone, MessageSquareHeart, Plus, Star, Trash2 } from 'lucide-react';
+import { Check, Copy, Download, KeyRound, Languages, Lock, Megaphone, MessageSquareHeart, Plus, Star, Trash2 } from 'lucide-react';
 import { getChartColors } from '../../lib/chartSetup';
 import {
   createSubscriptionVouchers,
@@ -10,8 +10,14 @@ import {
   publishPlatformPoll,
   publishPlatformUpdate,
   togglePlatformPollActive,
+  updatePlatformPollTranslations,
 } from '../../lib/firestoreService';
 import { getTranslations } from '../../lib/i18n';
+import {
+  getAvailablePollLanguages,
+  getLocalizedPollOptions,
+  getLocalizedPollQuestion,
+} from '../../lib/pollLocalization';
 import { getDaysUntilExpiry } from '../../lib/rbac';
 import { todayIso } from '../../lib/riskUtils';
 import type {
@@ -70,11 +76,26 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
     summary: '',
   });
 
-  const [pollForm, setPollForm] = useState({
-    question: '',
-    options: ['', ''],
+  const [pollLang, setPollLang] = useState<Lang>(lang);
+  const [pollForm, setPollForm] = useState<{
+    questions: Record<Lang, string>;
+    options: Record<Lang, string[]>;
+    allowRating: boolean;
+    allowComment: boolean;
+  }>({
+    questions: { ar: '', fr: '', en: '' },
+    options: { ar: ['', ''], fr: ['', ''], en: ['', ''] },
     allowRating: true,
     allowComment: true,
+  });
+  const [editingPollId, setEditingPollId] = useState('');
+  const [editPollLang, setEditPollLang] = useState<Lang>('fr');
+  const [editPollDraft, setEditPollDraft] = useState<{
+    questions: Record<Lang, string>;
+    options: Record<Lang, string[]>;
+  }>({
+    questions: { ar: '', fr: '', en: '' },
+    options: { ar: [], fr: [], en: [] },
   });
 
   const stats = useMemo(() => {
@@ -205,34 +226,109 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
 
   const handlePublishPoll = async (e: React.FormEvent) => {
     e.preventDefault();
-    const validOpts = pollForm.options.map((o) => o.trim()).filter(Boolean);
-    if (!pollForm.question.trim() || validOpts.length < 2) {
+    const slotCount = pollForm.options.ar.length;
+    const primaryLang: Lang =
+      pollForm.questions.ar.trim() && pollForm.options.ar.filter((o) => o.trim()).length >= 2
+        ? 'ar'
+        : pollForm.questions.fr.trim() && pollForm.options.fr.filter((o) => o.trim()).length >= 2
+          ? 'fr'
+          : 'en';
+    const primaryQuestion = pollForm.questions[primaryLang].trim();
+    const keptIndexes = Array.from({ length: slotCount }, (_, i) => i).filter(
+      (i) => (pollForm.options[primaryLang][i] || '').trim().length > 0
+    );
+
+    if (!primaryQuestion || keptIndexes.length < 2) {
       setError(
         lang === 'ar'
-          ? 'أدخل سؤال الاستطلاع وخيارين على الأقل.'
+          ? 'أدخل سؤال الاستطلاع وخيارين على الأقل في لغة واحدة على الأقل (العربية أو الفرنسية أو الإنجليزية).'
           : lang === 'fr'
-            ? 'Saisissez une question et au moins 2 choix.'
-            : 'Enter a poll question and at least 2 options.'
+            ? 'Saisissez une question et au moins 2 choix dans au moins une langue (AR, FR ou EN).'
+            : 'Enter a poll question and at least 2 options in at least one language (AR, FR, or EN).'
       );
       return;
     }
+
+    const pickOptions = (target: Lang) => keptIndexes.map((i) => (pollForm.options[target][i] || '').trim());
+
     setSaving(true);
     setError('');
     setNotice('');
     try {
       await publishPlatformPoll({
-        question: pollForm.question,
-        options: validOpts,
+        question: primaryQuestion,
+        options: pickOptions(primaryLang),
+        questionAr: pollForm.questions.ar.trim() || undefined,
+        questionFr: pollForm.questions.fr.trim() || undefined,
+        questionEn: pollForm.questions.en.trim() || undefined,
+        optionsAr: pickOptions('ar'),
+        optionsFr: pickOptions('fr'),
+        optionsEn: pickOptions('en'),
         allowRating: pollForm.allowRating,
         allowComment: pollForm.allowComment,
       });
-      setPollForm({ question: '', options: ['', ''], allowRating: true, allowComment: true });
+      setPollForm({
+        questions: { ar: '', fr: '', en: '' },
+        options: { ar: ['', ''], fr: ['', ''], en: ['', ''] },
+        allowRating: true,
+        allowComment: true,
+      });
       setNotice(
         lang === 'ar'
           ? 'تم نشر سبر الآراء المجهول لجميع المشتركين.'
           : lang === 'fr'
             ? 'Sondage anonyme publié à tous les abonnés.'
             : 'Anonymous poll broadcast to all subscribers.'
+      );
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openPollTranslationEditor = (poll: PlatformPoll) => {
+    const count = poll.options.length;
+    const pad = (arr: string[] | undefined, fallback?: string[]) =>
+      Array.from({ length: count }, (_, i) => arr?.[i] ?? fallback?.[i] ?? '');
+    const isArabicPrimary = /[\u0600-\u06FF]/.test(poll.question || '');
+    setEditingPollId(poll.id);
+    setEditPollLang(lang === 'ar' ? 'fr' : lang);
+    setEditPollDraft({
+      questions: {
+        ar: poll.questionAr ?? (isArabicPrimary ? poll.question : ''),
+        fr: poll.questionFr ?? '',
+        en: poll.questionEn ?? '',
+      },
+      options: {
+        ar: pad(poll.optionsAr, isArabicPrimary ? poll.options : undefined),
+        fr: pad(poll.optionsFr),
+        en: pad(poll.optionsEn),
+      },
+    });
+  };
+
+  const handleSavePollTranslations = async (poll: PlatformPoll) => {
+    setSaving(true);
+    setError('');
+    setNotice('');
+    try {
+      await updatePlatformPollTranslations(poll, {
+        questionAr: editPollDraft.questions.ar,
+        questionFr: editPollDraft.questions.fr,
+        questionEn: editPollDraft.questions.en,
+        optionsAr: editPollDraft.options.ar,
+        optionsFr: editPollDraft.options.fr,
+        optionsEn: editPollDraft.options.en,
+      });
+      setEditingPollId('');
+      setNotice(
+        lang === 'ar'
+          ? 'تم حفظ ترجمات الاستطلاع بنجاح دون التأثير على الأصوات الحالية.'
+          : lang === 'fr'
+            ? 'Traductions enregistrées sans affecter les votes existants.'
+            : 'Poll translations saved without affecting existing votes.'
       );
       await onRefresh();
     } catch (err) {
@@ -686,54 +782,106 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
               </p>
             </div>
 
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {(['ar', 'fr', 'en'] as Lang[]).map((code) => {
+                const filled = Boolean(pollForm.questions[code].trim());
+                const active = pollLang === code;
+                const label = code === 'ar' ? 'العربية (AR)' : code === 'fr' ? 'Français (FR)' : 'English (EN)';
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => setPollLang(code)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                      active
+                        ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-300'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Languages className="w-3.5 h-3.5" />
+                    {label}
+                    {filled && <Check className="w-3 h-3 text-emerald-600" />}
+                  </button>
+                );
+              })}
+              <span className="text-[11px] text-slate-500">
+                {lang === 'ar'
+                  ? 'أدخل الترجمة لكل لغة ليظهر الاستطلاع بلغة كل مستخدم تلقائياً.'
+                  : lang === 'fr'
+                    ? 'Renseignez chaque langue pour afficher le sondage dans la langue de l’utilisateur.'
+                    : 'Fill each language so subscribers automatically see the poll in their own language.'}
+              </span>
+            </div>
+
             <Field
-              label={lang === 'ar' ? 'سؤال الاستطلاع' : lang === 'fr' ? 'Question du sondage' : 'Poll Question'}
-              required
+              label={
+                pollLang === 'ar'
+                  ? 'سؤال الاستطلاع (العربية)'
+                  : pollLang === 'fr'
+                    ? 'Question du sondage (Français)'
+                    : 'Poll Question (English)'
+              }
             >
               <input
                 type="text"
+                dir={pollLang === 'ar' ? 'rtl' : 'ltr'}
                 maxLength={220}
-                value={pollForm.question}
-                onChange={(e) => setPollForm({ ...pollForm, question: e.target.value })}
+                value={pollForm.questions[pollLang]}
+                onChange={(e) =>
+                  setPollForm({
+                    ...pollForm,
+                    questions: { ...pollForm.questions, [pollLang]: e.target.value },
+                  })
+                }
                 placeholder={
-                  lang === 'ar'
+                  pollLang === 'ar'
                     ? 'مثال: ما رأيك في سهولة استخدام منصة QHSE Pro؟'
-                    : lang === 'fr'
+                    : pollLang === 'fr'
                       ? 'Ex : Que pensez-vous de la facilité d’utilisation de QHSE Pro ?'
                       : 'e.g. How satisfied are you with QHSE Pro?'
                 }
                 className={inputCls}
-                required
               />
             </Field>
 
             <div className="space-y-2">
               <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'ar' ? 'خيارات الإجابة (2 إلى 6)' : lang === 'fr' ? 'Choix de réponse (2 à 6)' : 'Answer Options (2–6)'}
+                {pollLang === 'ar'
+                  ? 'خيارات الإجابة بالعربية (2 إلى 6)'
+                  : pollLang === 'fr'
+                    ? 'Choix de réponse en français (2 à 6)'
+                    : 'Answer Options in English (2–6)'}
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {pollForm.options.map((opt, idx) => (
+                {pollForm.options[pollLang].map((opt, idx) => (
                   <div key={idx} className="flex items-center gap-2">
                     <input
                       type="text"
+                      dir={pollLang === 'ar' ? 'rtl' : 'ltr'}
                       maxLength={80}
                       value={opt}
                       onChange={(e) => {
-                        const next = [...pollForm.options];
-                        next[idx] = e.target.value;
-                        setPollForm({ ...pollForm, options: next });
+                        const nextLangOpts = [...pollForm.options[pollLang]];
+                        nextLangOpts[idx] = e.target.value;
+                        setPollForm({
+                          ...pollForm,
+                          options: { ...pollForm.options, [pollLang]: nextLangOpts },
+                        });
                       }}
-                      placeholder={`${lang === 'ar' ? 'خيار' : lang === 'fr' ? 'Option' : 'Option'} ${idx + 1}`}
+                      placeholder={`${pollLang === 'ar' ? 'خيار' : 'Option'} ${idx + 1}`}
                       className={inputCls}
-                      required={idx < 2}
                     />
-                    {pollForm.options.length > 2 && (
+                    {pollForm.options.ar.length > 2 && (
                       <button
                         type="button"
                         onClick={() =>
                           setPollForm({
                             ...pollForm,
-                            options: pollForm.options.filter((_, i) => i !== idx),
+                            options: {
+                              ar: pollForm.options.ar.filter((_, i) => i !== idx),
+                              fr: pollForm.options.fr.filter((_, i) => i !== idx),
+                              en: pollForm.options.en.filter((_, i) => i !== idx),
+                            },
                           })
                         }
                         className="p-2 rounded-lg text-slate-400 hover:text-red-600 cursor-pointer"
@@ -745,10 +893,19 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
                   </div>
                 ))}
               </div>
-              {pollForm.options.length < 6 && (
+              {pollForm.options.ar.length < 6 && (
                 <button
                   type="button"
-                  onClick={() => setPollForm({ ...pollForm, options: [...pollForm.options, ''] })}
+                  onClick={() =>
+                    setPollForm({
+                      ...pollForm,
+                      options: {
+                        ar: [...pollForm.options.ar, ''],
+                        fr: [...pollForm.options.fr, ''],
+                        en: [...pollForm.options.en, ''],
+                      },
+                    })
+                  }
                   className={`${secondaryBtnCls} px-3 py-1.5 text-xs`}
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -813,6 +970,11 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
                   : null;
                 const comments = votes.map((r) => (r.comment || '').trim()).filter(Boolean);
 
+                const availLangs = getAvailablePollLanguages(poll);
+                const localizedQuestion = getLocalizedPollQuestion(poll, lang);
+                const localizedOptions = getLocalizedPollOptions(poll, lang);
+                const isEditingTranslations = editingPollId === poll.id;
+
                 return (
                   <div
                     key={poll.id}
@@ -846,6 +1008,10 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
                           <span className="font-mono-num text-slate-600 dark:text-slate-400">
                             {total} {lang === 'ar' ? 'تصويت مجهول' : lang === 'fr' ? 'votes anonymes' : 'anonymous votes'}
                           </span>
+                          <span className="text-slate-300 dark:text-slate-700">·</span>
+                          <span className="inline-flex items-center gap-1 font-mono-num uppercase text-[10px] font-semibold text-teal-700 dark:text-teal-400">
+                            {availLangs.join(' / ')}
+                          </span>
                           {avgRating && (
                             <>
                               <span className="text-slate-300 dark:text-slate-700">·</span>
@@ -857,10 +1023,21 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
                           )}
                         </div>
                         <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {poll.question}
+                          {localizedQuestion}
                         </h4>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() =>
+                            isEditingTranslations ? setEditingPollId('') : openPollTranslationEditor(poll)
+                          }
+                          className={`${secondaryBtnCls} px-3 py-1.5 text-xs`}
+                        >
+                          <Languages className="w-3.5 h-3.5" />
+                          {lang === 'ar' ? 'ترجمة' : lang === 'fr' ? 'Traduire' : 'Translate'}
+                        </button>
                         <button
                           type="button"
                           disabled={saving}
@@ -891,8 +1068,87 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
                       </div>
                     </div>
 
+                    {isEditingTranslations && (
+                      <div className="p-4 rounded-lg border border-teal-200 dark:border-teal-900/70 bg-teal-50/40 dark:bg-teal-950/20 space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {(['ar', 'fr', 'en'] as Lang[]).map((code) => (
+                            <button
+                              key={code}
+                              type="button"
+                              onClick={() => setEditPollLang(code)}
+                              className={`px-2.5 py-1 rounded-md text-xs font-medium border cursor-pointer ${
+                                editPollLang === code
+                                  ? 'border-teal-700 bg-white dark:bg-slate-900 text-teal-800 dark:text-teal-300'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {code === 'ar' ? 'العربية (AR)' : code === 'fr' ? 'Français (FR)' : 'English (EN)'}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="text"
+                          dir={editPollLang === 'ar' ? 'rtl' : 'ltr'}
+                          maxLength={220}
+                          value={editPollDraft.questions[editPollLang]}
+                          onChange={(e) =>
+                            setEditPollDraft({
+                              ...editPollDraft,
+                              questions: { ...editPollDraft.questions, [editPollLang]: e.target.value },
+                            })
+                          }
+                          placeholder={
+                            editPollLang === 'ar'
+                              ? 'سؤال الاستطلاع بالعربية'
+                              : editPollLang === 'fr'
+                                ? 'Question en français'
+                                : 'Question in English'
+                          }
+                          className={inputCls}
+                        />
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {poll.options.map((baseOpt, idx) => (
+                            <input
+                              key={idx}
+                              type="text"
+                              dir={editPollLang === 'ar' ? 'rtl' : 'ltr'}
+                              maxLength={80}
+                              value={editPollDraft.options[editPollLang][idx] ?? ''}
+                              onChange={(e) => {
+                                const nextArr = [...editPollDraft.options[editPollLang]];
+                                nextArr[idx] = e.target.value;
+                                setEditPollDraft({
+                                  ...editPollDraft,
+                                  options: { ...editPollDraft.options, [editPollLang]: nextArr },
+                                });
+                              }}
+                              placeholder={`${idx + 1}. ${baseOpt}`}
+                              className={inputCls}
+                            />
+                          ))}
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditingPollId('')}
+                            className={`${secondaryBtnCls} px-3 py-1.5 text-xs`}
+                          >
+                            {t.cancel}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => void handleSavePollTranslations(poll)}
+                            className={`${primaryBtnCls} px-3 py-1.5 text-xs`}
+                          >
+                            {saving ? t.saving : t.save}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     <div className="space-y-2.5">
-                      {poll.options.map((opt, idx) => {
+                      {localizedOptions.map((opt, idx) => {
                         const count = votes.filter((v) => v.optionIndex === idx).length;
                         const pct = total > 0 ? Math.round((count / total) * 100) : 0;
                         return (

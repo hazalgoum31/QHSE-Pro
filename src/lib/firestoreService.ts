@@ -312,9 +312,21 @@ export async function loadActivePlatformPolls(): Promise<PlatformPoll[]> {
   }
 }
 
+function alignTranslatedOptions(raw: string[] | undefined, targetCount: number): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const aligned = Array.from({ length: targetCount }, (_, i) => (raw[i] ?? '').trim().slice(0, 80));
+  return aligned.some((v) => v.length > 0) ? aligned : undefined;
+}
+
 export async function publishPlatformPoll(input: {
   question: string;
   options: string[];
+  questionAr?: string;
+  questionFr?: string;
+  questionEn?: string;
+  optionsAr?: string[];
+  optionsFr?: string[];
+  optionsEn?: string[];
   allowRating: boolean;
   allowComment: boolean;
 }): Promise<string> {
@@ -327,20 +339,73 @@ export async function publishPlatformPoll(input: {
   if (cleanOptions.length < 2) {
     throw new Error('At least 2 options are required.');
   }
+  const payload: Record<string, unknown> = {
+    question: input.question.trim().slice(0, 220),
+    options: cleanOptions,
+    allowRating: Boolean(input.allowRating),
+    allowComment: Boolean(input.allowComment),
+    active: true,
+    publishedAt: todayIso(),
+    ownerId: uid,
+    createdAt: serverTimestamp(),
+  };
+
+  const qAr = (input.questionAr || '').trim().slice(0, 220);
+  const qFr = (input.questionFr || '').trim().slice(0, 220);
+  const qEn = (input.questionEn || '').trim().slice(0, 220);
+  if (qAr) payload.questionAr = qAr;
+  if (qFr) payload.questionFr = qFr;
+  if (qEn) payload.questionEn = qEn;
+
+  const optsAr = alignTranslatedOptions(input.optionsAr, cleanOptions.length);
+  const optsFr = alignTranslatedOptions(input.optionsFr, cleanOptions.length);
+  const optsEn = alignTranslatedOptions(input.optionsEn, cleanOptions.length);
+  if (optsAr) payload.optionsAr = optsAr;
+  if (optsFr) payload.optionsFr = optsFr;
+  if (optsEn) payload.optionsEn = optsEn;
+
   try {
-    await setDoc(doc(db, 'platformPolls', id), {
-      question: input.question.trim().slice(0, 220),
-      options: cleanOptions,
-      allowRating: Boolean(input.allowRating),
-      allowComment: Boolean(input.allowComment),
-      active: true,
-      publishedAt: todayIso(),
-      ownerId: uid,
-      createdAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'platformPolls', id), payload);
     return id;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `platformPolls/${id}`);
+  }
+}
+
+export async function updatePlatformPollTranslations(
+  poll: PlatformPoll,
+  input: {
+    questionAr?: string;
+    questionFr?: string;
+    questionEn?: string;
+    optionsAr?: string[];
+    optionsFr?: string[];
+    optionsEn?: string[];
+  }
+): Promise<void> {
+  const count = poll.options.length;
+  const patch: Record<string, unknown> = {};
+
+  const qAr = (input.questionAr ?? '').trim().slice(0, 220);
+  const qFr = (input.questionFr ?? '').trim().slice(0, 220);
+  const qEn = (input.questionEn ?? '').trim().slice(0, 220);
+  if (qAr) patch.questionAr = qAr;
+  if (qFr) patch.questionFr = qFr;
+  if (qEn) patch.questionEn = qEn;
+
+  const optsAr = alignTranslatedOptions(input.optionsAr, count);
+  const optsFr = alignTranslatedOptions(input.optionsFr, count);
+  const optsEn = alignTranslatedOptions(input.optionsEn, count);
+  if (optsAr) patch.optionsAr = optsAr;
+  if (optsFr) patch.optionsFr = optsFr;
+  if (optsEn) patch.optionsEn = optsEn;
+
+  if (Object.keys(patch).length === 0) return;
+
+  try {
+    await updateDoc(doc(db, 'platformPolls', poll.id), patch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `platformPolls/${poll.id}`);
   }
 }
 

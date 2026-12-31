@@ -107,6 +107,12 @@ export interface PlatformPoll {
   id: string;
   question: string;
   options: string[];
+  questionAr?: string;
+  questionFr?: string;
+  questionEn?: string;
+  optionsAr?: string[];
+  optionsFr?: string[];
+  optionsEn?: string[];
   allowRating: boolean;
   allowComment: boolean;
   active: boolean;
