@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import { auth } from './firebase';
 import type { Lang, PlatformPoll } from '../types/qhse';
 
 export interface TranslatedPollContent {
@@ -132,13 +131,9 @@ export async function translatePollContent(input: {
   if (existing) return existing;
 
   const task = (async () => {
-    const token = await auth.currentUser?.getIdToken();
     const res = await fetch('/api/polls/translate', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         question: input.question.trim(),
         options: input.options.map((o) => o.trim()),
