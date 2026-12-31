@@ -455,6 +455,9 @@ export interface BackupManifest extends TenantDoc {
   totalDocs: number;
   collectionsCount: number;
   formatVersion: string;
+  status?: 'creating' | 'completed' | 'failed';
+  totalChunks?: number;
+  expectedDocsCount?: number;
 }
 
 export interface ActivityLog extends TenantDoc {

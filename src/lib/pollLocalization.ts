@@ -232,7 +232,15 @@ export function useAutoTranslatedPolls(
         })
         .catch((err) => {
           if (!cancelled) {
-            setTranslationError(err instanceof Error ? err.message : String(err));
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            const isUnconfigured =
+              rawMsg.includes('not configured') ||
+              rawMsg.includes('GEMINI_API_KEY') ||
+              rawMsg.includes('503') ||
+              rawMsg.includes('Failed to fetch');
+            if (!isUnconfigured) {
+              setTranslationError(rawMsg);
+            }
           }
         })
         .finally(() => {

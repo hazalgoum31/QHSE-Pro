@@ -7,13 +7,16 @@ import {
   getDocs,
   limit,
   query,
+  type QueryDocumentSnapshot,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
+import { requestRedeemVoucher, requestTrialOrganization } from './billingApiClient';
 import {
   BACKUP_COLLECTIONS,
   type ActivityLog,
@@ -438,100 +441,30 @@ export async function createSelfServiceOrganization(
   const user = auth.currentUser;
   if (!user || !user.email) throw new Error('Not authenticated');
   const email = user.email.toLowerCase();
-  const orgId = `org-${randomChars(10, 'abcdefghjkmnpqrstuvwxyz23456789')}`;
-  const slug = generateSecretSlug();
-  const accessCode = generateAccessCode();
-  const metricId = generateDocId('mtr');
-  const startsAt = todayIso();
-  const expiresAt = addDaysIso(120, startsAt);
-  const maxSites = Math.max(1, Math.min(10, Math.round(Number(input.expectedSites || 5))));
-  const orgName = input.name.trim().slice(0, 140);
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'organizations', orgId), {
-    name: orgName,
-    slug,
-    accessCode,
-    metricId,
-    adminEmail: email,
-    country: (input.country || '').trim().slice(0, 80),
-    phone: (input.phone || '').trim().slice(0, 40),
-    plan: 'trial',
-    subscriptionStatus: 'trial',
-    subscriptionStartsAt: startsAt,
-    subscriptionExpiresAt: expiresAt,
-    maxSites,
-    annualPriceUsd: 0,
-    termsAcceptedAt: serverTimestamp(),
-    termsVersion: CURRENT_TERMS_VERSION,
-    ownerId: user.uid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'orgDirectory', slug), {
-    orgId,
-    name: orgName,
-    slug,
-    active: true,
-    updatedAt: serverTimestamp(),
-  });
-
-  // Strictly anonymous metric for platform owner counts (no name, email, slug, orgId, or accessCode)
-  batch.set(doc(db, 'tenantMetrics', metricId), {
-    plan: 'trial',
-    subscriptionStatus: 'trial',
-    expiresAt,
-    maxSites,
-    annualPriceUsd: 0,
-    updatedAt: serverTimestamp(),
+  const result = await requestTrialOrganization({
+    name: input.name,
+    country: input.country,
+    phone: input.phone,
+    expectedSites: input.expectedSites,
   });
 
   const displayName = (existingProfile?.displayName || user.displayName || email.split('@')[0] || 'Admin').slice(0, 120);
-  if (existingProfile) {
-    batch.update(doc(db, 'users', user.uid), {
-      orgId,
-      role: 'admin',
-      status: 'active',
-      jobTitle: 'QHSE Organization Admin',
-      siteIds: [],
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    batch.set(doc(db, 'users', user.uid), {
-      orgId,
-      email: email.slice(0, 160),
-      displayName,
-      jobTitle: 'QHSE Organization Admin',
-      role: 'admin',
-      status: 'active',
-      siteIds: [],
-      ownerId: user.uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  }
-
-  try {
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `organizations/${orgId}`);
-  }
 
   const organization: Organization = {
-    id: orgId,
-    name: orgName,
-    slug,
-    accessCode,
-    metricId,
+    id: result.orgId,
+    name: input.name.trim().slice(0, 140),
+    slug: result.slug,
+    accessCode: result.accessCode,
+    metricId: result.metricId,
     adminEmail: email,
     country: (input.country || '').trim().slice(0, 80),
     phone: (input.phone || '').trim().slice(0, 40),
     plan: 'trial',
     subscriptionStatus: 'trial',
-    subscriptionStartsAt: startsAt,
-    subscriptionExpiresAt: expiresAt,
-    maxSites,
+    subscriptionStartsAt: result.subscriptionStartsAt,
+    subscriptionExpiresAt: result.subscriptionExpiresAt,
+    maxSites: result.maxSites,
     annualPriceUsd: 0,
     termsAcceptedAt: todayIso(),
     termsVersion: CURRENT_TERMS_VERSION,
@@ -542,7 +475,7 @@ export async function createSelfServiceOrganization(
 
   const profile: UserProfile = {
     id: user.uid,
-    orgId,
+    orgId: result.orgId,
     email: email.slice(0, 160),
     displayName,
     jobTitle: 'QHSE Organization Admin',
@@ -619,85 +552,20 @@ export async function redeemSubscriptionVoucher(
     throw new Error('INVALID_VOUCHER');
   }
 
-  const vSnap = await getDoc(doc(db, 'subscriptionVouchers', code));
-  if (!vSnap.exists()) {
-    throw new Error('VOUCHER_NOT_FOUND');
-  }
-  const voucher = vSnap.data() as Omit<SubscriptionVoucher, 'id'>;
-  if (voucher.status !== 'available') {
-    throw new Error('VOUCHER_ALREADY_USED');
-  }
-
-  const baseDate = org.subscriptionExpiresAt && org.subscriptionExpiresAt >= todayIso() ? org.subscriptionExpiresAt : todayIso();
-  const newExpiry = addDaysIso(voucher.durationDays || 365, baseDate);
-  const newSlug = generateSecretSlug();
-  const newAccessCode = generateAccessCode();
-  const metricId = org.metricId || generateDocId('mtr');
-
-  let oldDirExists = false;
-  if (org.slug && org.slug !== newSlug) {
-    try {
-      const oldSnap = await getDoc(doc(db, 'orgDirectory', org.slug));
-      oldDirExists = oldSnap.exists();
-    } catch {
-      oldDirExists = false;
-    }
-  }
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, 'subscriptionVouchers', code), {
-    status: 'redeemed',
-    redeemedAt: serverTimestamp(),
-  });
-
-  if (oldDirExists) {
-    batch.delete(doc(db, 'orgDirectory', org.slug));
-  }
-
-  batch.set(doc(db, 'orgDirectory', newSlug), {
+  const result = await requestRedeemVoucher({
     orgId: org.id,
-    name: org.name,
-    slug: newSlug,
-    active: true,
-    updatedAt: serverTimestamp(),
+    rawCode: code,
   });
 
-  batch.update(doc(db, 'organizations', org.id), {
-    plan: voucher.plan,
-    subscriptionStatus: 'active',
-    subscriptionExpiresAt: newExpiry,
-    maxSites: voucher.maxSites,
-    annualPriceUsd: voucher.annualPriceUsd,
-    lastVoucherCode: code,
-    slug: newSlug,
-    accessCode: newAccessCode,
-    metricId,
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'tenantMetrics', metricId), {
-    plan: voucher.plan,
-    subscriptionStatus: 'active',
-    expiresAt: newExpiry,
-    maxSites: voucher.maxSites,
-    annualPriceUsd: voucher.annualPriceUsd,
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await batch.commit();
-    return {
-      newSlug,
-      newAccessCode,
-      newExpiry,
-      plan: voucher.plan,
-      maxSites: voucher.maxSites,
-      annualPriceUsd: voucher.annualPriceUsd,
-      metricId,
-    };
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `organizations/${org.id}`);
-  }
+  return {
+    newSlug: result.newSlug,
+    newAccessCode: result.newAccessCode,
+    newExpiry: result.newExpiry,
+    plan: result.plan,
+    maxSites: result.maxSites,
+    annualPriceUsd: result.annualPriceUsd,
+    metricId: result.metricId,
+  };
 }
 
 // ---- Auth & Tenant Profile Bootstrap ----
@@ -804,6 +672,14 @@ export async function ensureUserProfile(targetOrgId?: string | null): Promise<{
   };
 }
 
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 // ---- Tenant-Scoped Collection Fetching ----
 async function fetchCollection<T extends { id: string }>(
   colName: string,
@@ -816,30 +692,98 @@ async function fetchCollection<T extends { id: string }>(
   if (scopeField === 'adminOnly' && !isAdmin) return [];
   if (!isAdmin && siteIds.length === 0) return [];
 
+  const PAGE_SIZE = 150;
+  const SAFETY_MAX = 2000;
+
   try {
     if (isAdmin) {
-      const q = query(collection(db, colName), where('orgId', '==', orgId), limit(MAX_LIST));
-      const snap = await getDocs(q);
-      return snap.docs.map((d) => ({ id: d.id, ...(d.data() as object) } as T));
+      const results: T[] = [];
+      const seenIds = new Set<string>();
+      let lastVisible: QueryDocumentSnapshot | undefined;
+      let hasMore = true;
+
+      while (hasMore && results.length < SAFETY_MAX) {
+        const q = lastVisible
+          ? query(collection(db, colName), where('orgId', '==', orgId), startAfter(lastVisible), limit(PAGE_SIZE))
+          : query(collection(db, colName), where('orgId', '==', orgId), limit(PAGE_SIZE));
+
+        const snap = await getDocs(q);
+        if (snap.empty) break;
+
+        for (const d of snap.docs) {
+          if (!seenIds.has(d.id)) {
+            seenIds.add(d.id);
+            results.push({ id: d.id, ...(d.data() as object) } as T);
+          }
+        }
+
+        if (snap.docs.length < PAGE_SIZE) {
+          hasMore = false;
+        } else {
+          lastVisible = snap.docs[snap.docs.length - 1];
+        }
+      }
+      return results;
     }
 
-    const slice = siteIds.slice(0, 30);
-    const q =
-      scopeField === 'id'
-        ? query(
-            collection(db, colName),
-            where('orgId', '==', orgId),
-            where(documentId(), 'in', slice),
-            limit(MAX_LIST)
-          )
-        : query(
-            collection(db, colName),
-            where('orgId', '==', orgId),
-            where('siteId', 'in', slice),
-            limit(MAX_LIST)
-          );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as object) } as T));
+    // Site Manager / Site Inspector:
+    // Support arbitrarily many sites by chunking siteIds into batches of <= 30
+    const siteChunks = chunkArray(siteIds, 30);
+    const resultsMap = new Map<string, T>();
+
+    for (const chunk of siteChunks) {
+      if (chunk.length === 0) continue;
+      let lastVisible: QueryDocumentSnapshot | undefined;
+      let hasMore = true;
+
+      while (hasMore && resultsMap.size < SAFETY_MAX) {
+        const q =
+          scopeField === 'id'
+            ? lastVisible
+              ? query(
+                  collection(db, colName),
+                  where('orgId', '==', orgId),
+                  where(documentId(), 'in', chunk),
+                  startAfter(lastVisible),
+                  limit(PAGE_SIZE)
+                )
+              : query(
+                  collection(db, colName),
+                  where('orgId', '==', orgId),
+                  where(documentId(), 'in', chunk),
+                  limit(PAGE_SIZE)
+                )
+            : lastVisible
+              ? query(
+                  collection(db, colName),
+                  where('orgId', '==', orgId),
+                  where('siteId', 'in', chunk),
+                  startAfter(lastVisible),
+                  limit(PAGE_SIZE)
+                )
+              : query(
+                  collection(db, colName),
+                  where('orgId', '==', orgId),
+                  where('siteId', 'in', chunk),
+                  limit(PAGE_SIZE)
+                );
+
+        const snap = await getDocs(q);
+        if (snap.empty) break;
+
+        for (const d of snap.docs) {
+          resultsMap.set(d.id, { id: d.id, ...(d.data() as object) } as T);
+        }
+
+        if (snap.docs.length < PAGE_SIZE) {
+          hasMore = false;
+        } else {
+          lastVisible = snap.docs[snap.docs.length - 1];
+        }
+      }
+    }
+
+    return Array.from(resultsMap.values());
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, colName);
   }
@@ -1745,18 +1689,30 @@ export async function createCloudBackup(
   const backupId = generateDocId('bkp');
   const payload = buildJsonBackupPayload(bundle, label, orgId);
 
+  let totalChunks = 0;
+  for (const colName of BACKUP_COLLECTIONS) {
+    const items = payload.collections[colName] || [];
+    totalChunks += Math.ceil(items.length / CHUNK_SIZE);
+  }
+
   try {
+    // 1. Initial record with status: 'creating'
     await setDoc(doc(db, 'backups', backupId), {
       orgId,
       label: label.trim().slice(0, 140) || `Backup ${todayIso()}`,
       ownerId: uid,
       createdByName: actorLabel(profile).slice(0, 120),
       totalDocs: payload.totalDocs,
+      expectedDocsCount: payload.totalDocs,
+      totalChunks,
+      status: 'creating',
       collectionsCount: BACKUP_COLLECTIONS.length,
       formatVersion: '2.0',
       createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
 
+    // 2. Write all subcollection chunks
     for (const colName of BACKUP_COLLECTIONS) {
       const items = payload.collections[colName] || [];
       for (let i = 0; i < items.length; i += CHUNK_SIZE) {
@@ -1773,10 +1729,70 @@ export async function createCloudBackup(
       }
     }
 
-    await logActivity(orgId, 'global', 'backup', 'create_backup', `${label} (${payload.totalDocs} docs)`, profile, backupId);
+    // 3. Mark completed authoritatively
+    await updateDoc(doc(db, 'backups', backupId), {
+      status: 'completed',
+      updatedAt: serverTimestamp(),
+    });
+
+    await logActivity(
+      orgId,
+      'global',
+      'backup',
+      'create_backup',
+      `${label} (${payload.totalDocs} docs, ${totalChunks} chunks)`,
+      profile,
+      backupId
+    );
     return backupId;
   } catch (err) {
+    try {
+      await updateDoc(doc(db, 'backups', backupId), {
+        status: 'failed',
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Ignore secondary update error
+    }
     handleFirestoreError(err, OperationType.CREATE, `backups/${backupId}`);
+  }
+}
+
+/**
+ * Validates the backup payload structure, schema, allowlisted collections,
+ * and tenant org isolation before any write transactions occur.
+ */
+export function preflightValidateBackupPayload(
+  targetOrgId: string,
+  collectionsMap: Record<string, Array<{ id: string; data: Record<string, unknown> }>>
+): void {
+  if (!collectionsMap || typeof collectionsMap !== 'object') {
+    throw new Error('INVALID_BACKUP_PAYLOAD: Root collections map missing or invalid.');
+  }
+
+  const allowedCollections = new Set<string>(BACKUP_COLLECTIONS);
+
+  for (const [colName, items] of Object.entries(collectionsMap)) {
+    if (!allowedCollections.has(colName)) {
+      throw new Error(`INVALID_BACKUP_PAYLOAD: Unauthorized collection "${colName}".`);
+    }
+    if (!Array.isArray(items)) {
+      throw new Error(`INVALID_BACKUP_PAYLOAD: Items in "${colName}" must be an array.`);
+    }
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || !item.id || typeof item.id !== 'string') {
+        throw new Error(`INVALID_BACKUP_PAYLOAD: Invalid document entry in "${colName}".`);
+      }
+      if (!item.data || typeof item.data !== 'object') {
+        throw new Error(`INVALID_BACKUP_PAYLOAD: Document data missing for "${item.id}" in "${colName}".`);
+      }
+      const docOrgId = item.data.orgId;
+      if (docOrgId && docOrgId !== targetOrgId) {
+        throw new Error(
+          `BACKUP_ORG_MISMATCH: Document "${item.id}" belongs to "${docOrgId}", not target "${targetOrgId}".`
+        );
+      }
+    }
   }
 }
 
@@ -1785,6 +1801,7 @@ export async function restoreMergeFromPayload(
   collectionsMap: Record<string, Array<{ id: string; data: Record<string, unknown> }>>,
   profile: UserProfile | null
 ): Promise<{ merged: number; skipped: number }> {
+  preflightValidateBackupPayload(orgId, collectionsMap);
   const uid = requireUid();
   let merged = 0;
   let skipped = 0;
@@ -1800,7 +1817,11 @@ export async function restoreMergeFromPayload(
       const ref = doc(db, colName, item.id);
       try {
         const existingSnap = await getDoc(ref);
-        const isAppendOnly = colName === 'riskHistory' || colName === 'activityLog' || colName === 'fireInspections' || colName === 'drills';
+        const isAppendOnly =
+          colName === 'riskHistory' ||
+          colName === 'activityLog' ||
+          colName === 'fireInspections' ||
+          colName === 'drills';
 
         if (existingSnap.exists()) {
           if (isAppendOnly) {
@@ -1840,7 +1861,14 @@ export async function restoreMergeFromPayload(
     }
   }
 
-  await logActivity(orgId, 'global', 'backup', 'restore_merge', `Merged ${merged} docs (${skipped} skipped)`, profile);
+  await logActivity(
+    orgId,
+    'global',
+    'backup',
+    'restore_merge',
+    `Merged ${merged} docs (${skipped} skipped)`,
+    profile
+  );
   return { merged, skipped };
 }
 
@@ -1850,18 +1878,111 @@ export async function restoreFromCloudBackup(
   profile: UserProfile | null
 ): Promise<{ merged: number; skipped: number }> {
   try {
-    const snap = await getDocs(query(collection(db, 'backups', backupId, 'chunks'), limit(200)));
+    // 1. Preflight parent backup document check
+    const backupSnap = await getDoc(doc(db, 'backups', backupId));
+    if (!backupSnap.exists()) {
+      throw new Error('BACKUP_NOT_FOUND');
+    }
+    const manifest = backupSnap.data() as BackupManifest;
+    if (manifest.status && manifest.status !== 'completed') {
+      throw new Error(`CANNOT_RESTORE_UNCOMPLETED_BACKUP: Backup status is "${manifest.status}".`);
+    }
+
+    // 2. Un-capped chunk retrieval with cursor pagination
+    const chunksCol = collection(db, 'backups', backupId, 'chunks');
+    const PAGE_SIZE = 100;
+    let lastVisible: QueryDocumentSnapshot | undefined;
+    let hasMore = true;
+    let chunksReadCount = 0;
     const collectionsMap: Record<string, Array<{ id: string; data: Record<string, unknown> }>> = {};
-    snap.docs.forEach((d) => {
-      const data = d.data();
-      const colName = data.collectionName as string;
-      const docs = (data.docs as Array<{ id: string; data: Record<string, unknown> }>) || [];
-      if (!collectionsMap[colName]) collectionsMap[colName] = [];
-      collectionsMap[colName].push(...docs);
-    });
+
+    while (hasMore) {
+      const q = lastVisible
+        ? query(chunksCol, startAfter(lastVisible), limit(PAGE_SIZE))
+        : query(chunksCol, limit(PAGE_SIZE));
+
+      const snap = await getDocs(q);
+      if (snap.empty) {
+        break;
+      }
+
+      chunksReadCount += snap.docs.length;
+      snap.docs.forEach((d) => {
+        const data = d.data();
+        const colName = data.collectionName as string;
+        const docs = (data.docs as Array<{ id: string; data: Record<string, unknown> }>) || [];
+        if (!collectionsMap[colName]) collectionsMap[colName] = [];
+        collectionsMap[colName].push(...docs);
+      });
+
+      if (snap.docs.length < PAGE_SIZE) {
+        hasMore = false;
+      } else {
+        lastVisible = snap.docs[snap.docs.length - 1];
+      }
+    }
+
+    if (manifest.totalChunks !== undefined && chunksReadCount !== manifest.totalChunks) {
+      throw new Error(
+        `CHUNK_COUNT_MISMATCH: Expected ${manifest.totalChunks} chunks but read ${chunksReadCount}.`
+      );
+    }
+
     return await restoreMergeFromPayload(orgId, collectionsMap, profile);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `backups/${backupId}/chunks`);
+  }
+}
+
+/**
+ * Cascading deletion of a cloud backup: purges all chunks in pages of 400 before
+ * removing the parent backup document.
+ */
+export async function deleteCloudBackup(
+  orgId: string,
+  backupId: string,
+  profile: UserProfile | null
+): Promise<void> {
+  try {
+    const bkpRef = doc(db, 'backups', backupId);
+    const bkpSnap = await getDoc(bkpRef);
+    if (!bkpSnap.exists()) return;
+
+    if (bkpSnap.data()?.orgId !== orgId) {
+      throw new Error('PERMISSION_DENIED: Backup belongs to another organization.');
+    }
+
+    // Purge chunks in batches of 400
+    const chunksCol = collection(db, 'backups', backupId, 'chunks');
+    let hasMore = true;
+    while (hasMore) {
+      const snap = await getDocs(query(chunksCol, limit(400)));
+      if (snap.empty) break;
+
+      const batch = writeBatch(db);
+      for (const d of snap.docs) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
+
+      if (snap.docs.length < 400) {
+        hasMore = false;
+      }
+    }
+
+    // Delete parent backup document
+    await deleteDoc(bkpRef);
+    await logActivity(
+      orgId,
+      'global',
+      'backup',
+      'delete_backup',
+      `Deleted backup ${backupId}`,
+      profile,
+      backupId
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `backups/${backupId}`);
   }
 }
 

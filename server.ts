@@ -21,6 +21,20 @@ const RATE_MAX_REQUESTS = 30;
 const translationCache = new Map<string, TranslationResultMap>();
 const ipBuckets = new Map<string, { count: number; resetAt: number }>();
 
+// OPS-01: Periodic TTL cleanup prevents unbounded memory growth from expired IP entries
+const IP_BUCKET_CLEANUP_MS = 5 * 60_000;
+const ipPruneInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of ipBuckets.entries()) {
+    if (entry.resetAt <= now) {
+      ipBuckets.delete(ip);
+    }
+  }
+}, IP_BUCKET_CLEANUP_MS);
+if (typeof ipPruneInterval.unref === 'function') {
+  ipPruneInterval.unref();
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -246,6 +260,25 @@ async function createApp() {
       });
     }
   });
+
+  try {
+    const { createBillingServer } = await import('./server/server.ts');
+    const billingApp = createBillingServer({
+      storeMode: 'memory',
+    });
+    app.use((req, res, next) => {
+      if (req.path === '/healthz' || req.path.startsWith('/api/billing')) {
+        return billingApp(req, res, next);
+      }
+      next();
+    });
+    console.log('[qhse-pro] billing routes mounted successfully');
+  } catch (billingErr) {
+    console.warn(
+      '[qhse-pro] billing routes skipped:',
+      billingErr instanceof Error ? billingErr.message : String(billingErr)
+    );
+  }
 
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'NOT_FOUND' });

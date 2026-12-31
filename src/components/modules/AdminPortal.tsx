@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Check, Copy, DatabaseBackup, Download, Eye, EyeOff, KeyRound, Lock, Plus, RefreshCw, Upload } from 'lucide-react';
+import { Check, Copy, DatabaseBackup, Download, Eye, EyeOff, KeyRound, Lock, Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { downloadJson } from '../../lib/exportUtils';
 import { getTranslations } from '../../lib/i18n';
 import {
@@ -7,6 +7,7 @@ import {
   buildOrgLink,
   createCloudBackup,
   createInvitation,
+  deleteCloudBackup,
   redeemSubscriptionVoucher,
   restoreFromCloudBackup,
   restoreMergeFromPayload,
@@ -179,6 +180,18 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
     }
   };
 
+  const handleDeleteCloud = async (backupId: string) => {
+    setSaving(true);
+    setMsg('');
+    try {
+      await deleteCloudBackup(orgId, backupId, profile);
+      setMsg(lang === 'ar' ? 'تم حذف النسخة الاحتياطية بنجاح.' : 'Backup deleted successfully.');
+      await onRefresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSeed = async () => {
     setSaving(true);
     setMsg('');
@@ -265,6 +278,8 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
       if (code === 'VOUCHER_NOT_FOUND') setVoucherError(t.saas.voucherNotFound);
       else if (code === 'VOUCHER_ALREADY_USED') setVoucherError(t.saas.voucherAlreadyUsed);
       else if (code === 'INVALID_VOUCHER') setVoucherError(t.saas.voucherInvalid);
+      else if (code === 'EMAIL_NOT_VERIFIED') setVoucherError(lang === 'ar' ? 'يجب تأكيد البريد الإلكتروني للمتابعة.' : 'Email verification is required.');
+      else if (code.includes('RATE_LIMITED') || code.includes('429')) setVoucherError(lang === 'ar' ? 'تم تجاوز حد المحاولات. يرجى الانتظار قليلاً.' : 'Rate limit exceeded. Please wait a moment.');
       else setVoucherError(code);
     } finally {
       setSaving(false);
@@ -683,12 +698,43 @@ export function AdminPortal({ orgId, organization, bundle, lang, profile, onRefr
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                   {bundle.backups.map((b) => (
                     <tr key={b.id}>
-                      <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">{b.label}</td>
+                      <td className="px-4 py-3 font-medium text-slate-900 dark:text-slate-100">
+                        <div className="flex items-center gap-2">
+                          <span>{b.label}</span>
+                          {b.status === 'creating' && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300">
+                              {lang === 'ar' ? 'جار الإنشاء...' : 'Creating...'}
+                            </span>
+                          )}
+                          {b.status === 'failed' && (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300">
+                              {lang === 'ar' ? 'فشل' : 'Failed'}
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="px-3 py-3 font-mono-num text-xs text-slate-500">{formatTimestamp(b.createdAt)}</td>
-                      <td className="px-3 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-400">{b.totalDocs} {t.admin.docsCount} · {b.collectionsCount} {t.admin.collectionsCount}</td>
-                      <td className="px-4 py-3 text-end">
-                        <button type="button" disabled={saving} onClick={() => handleRestoreCloud(b.id)} className={textActionBtnCls}>
+                      <td className="px-3 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-400">
+                        {b.totalDocs} {t.admin.docsCount} · {b.collectionsCount} {t.admin.collectionsCount}
+                        {b.totalChunks ? ` · ${b.totalChunks} chunks` : ''}
+                      </td>
+                      <td className="px-4 py-3 text-end space-x-2 rtl:space-x-reverse">
+                        <button
+                          type="button"
+                          disabled={saving || b.status === 'creating' || b.status === 'failed'}
+                          onClick={() => handleRestoreCloud(b.id)}
+                          className={textActionBtnCls}
+                        >
                           {t.admin.restoreMerge}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => handleDeleteCloud(b.id)}
+                          className="inline-flex items-center gap-1 text-xs text-rose-600 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 disabled:opacity-50"
+                          title={lang === 'ar' ? 'حذف النسخة الاحتياطية' : 'Delete backup'}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </td>
                     </tr>

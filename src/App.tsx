@@ -632,7 +632,14 @@ export default function App() {
       });
       await refreshData(res.organization.id, true, []);
     } catch (err) {
-      setOnboardError(err instanceof Error ? err.message : String(err));
+      const code = err instanceof Error ? err.message : String(err);
+      if (code === 'EMAIL_NOT_VERIFIED') {
+        setOnboardError(lang === 'ar' ? 'يجب تأكيد البريد الإلكتروني للمتابعة.' : 'Email verification is required.');
+      } else if (code.includes('RATE_LIMITED') || code.includes('429')) {
+        setOnboardError(lang === 'ar' ? 'تم تجاوز حد الطلبات. يرجى المحاولة بعد قليل.' : 'Rate limit exceeded. Please wait a moment.');
+      } else {
+        setOnboardError(code);
+      }
     } finally {
       setOnboardBusy(false);
     }
@@ -670,6 +677,8 @@ export default function App() {
       if (code === 'VOUCHER_NOT_FOUND') setLockError(t.saas.voucherNotFound);
       else if (code === 'VOUCHER_ALREADY_USED') setLockError(t.saas.voucherAlreadyUsed);
       else if (code === 'INVALID_VOUCHER') setLockError(t.saas.voucherInvalid);
+      else if (code === 'EMAIL_NOT_VERIFIED') setLockError(lang === 'ar' ? 'يجب تأكيد البريد الإلكتروني للمتابعة.' : 'Email verification is required.');
+      else if (code.includes('RATE_LIMITED') || code.includes('429')) setLockError(lang === 'ar' ? 'تم تجاوز حد المحاولات. يرجى الانتظار قليلاً.' : 'Rate limit exceeded. Please wait a moment.');
       else setLockError(code);
     } finally {
       setLockBusy(false);

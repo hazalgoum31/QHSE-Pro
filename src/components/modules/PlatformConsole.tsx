@@ -233,32 +233,49 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
     setError('');
     setNotice('');
     try {
-      const translations = await translatePollContent({
-        question: pollForm.question.trim(),
-        options: validOpts,
-        targetLangs: ['ar', 'fr', 'en'],
-      });
+      let translations: Record<string, { question: string; options: string[] }> | undefined;
+      try {
+        translations = await translatePollContent({
+          question: pollForm.question.trim(),
+          options: validOpts,
+          targetLangs: ['ar', 'fr', 'en'],
+        });
+      } catch (transErr) {
+        // Translation service not configured yet or transiently unavailable.
+        // We gracefully publish the poll in its source language without blocking the user.
+        console.warn('Poll auto-translation skipped during publish:', transErr);
+      }
 
       await publishPlatformPoll({
         question: pollForm.question.trim(),
         options: validOpts,
-        questionAr: translations.ar?.question,
-        questionFr: translations.fr?.question,
-        questionEn: translations.en?.question,
-        optionsAr: translations.ar?.options,
-        optionsFr: translations.fr?.options,
-        optionsEn: translations.en?.options,
+        questionAr: translations?.ar?.question,
+        questionFr: translations?.fr?.question,
+        questionEn: translations?.en?.question,
+        optionsAr: translations?.ar?.options,
+        optionsFr: translations?.fr?.options,
+        optionsEn: translations?.en?.options,
         allowRating: pollForm.allowRating,
         allowComment: pollForm.allowComment,
       });
       setPollForm({ question: '', options: ['', ''], allowRating: true, allowComment: true });
-      setNotice(
-        lang === 'ar'
-          ? 'تم نشر سبر الآراء وترجمته آلياً إلى العربية والفرنسية والإنجليزية.'
-          : lang === 'fr'
-            ? 'Sondage publié et traduit automatiquement en AR, FR et EN.'
-            : 'Poll published and automatically translated into AR, FR, and EN.'
-      );
+      if (translations && (translations.ar || translations.fr || translations.en)) {
+        setNotice(
+          lang === 'ar'
+            ? 'تم نشر سبر الآراء وترجمته آلياً إلى العربية والفرنسية والإنجليزية.'
+            : lang === 'fr'
+              ? 'Sondage publié et traduit automatiquement en AR, FR et EN.'
+              : 'Poll published and automatically translated into AR, FR, and EN.'
+        );
+      } else {
+        setNotice(
+          lang === 'ar'
+            ? 'تم نشر سبر الآراء بنجاح باللغة الأصلية (ستتم الترجمة التلقائية فور تفعيل خدمة الذكاء الاصطناعي).'
+            : lang === 'fr'
+              ? "Sondage publié avec succès dans la langue source (la traduction s'activera dès la configuration du service IA)."
+              : 'Poll published successfully in source language (auto-translation will activate once the AI service is configured).'
+        );
+      }
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
