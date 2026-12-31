@@ -26,16 +26,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Guard against leaked credentials and private keys
+      - name: Secret & config hygiene check
         run: |
           set -euo pipefail
           FOUND=0
-          if git ls-files | grep -iE '(^|/)(service[-_]?account.*\.json|firebase-adminsdk.*\.json|.*\.pem|.*\.p12|.*\.key)$'; then
-            echo "ERROR: Sensitive key or service account file tracked in git."
+          if git ls-files | grep -iE '(^|/)\.env($|\.(local|prod|production|staging))|(service[-_]?account.*\.json$|firebase-adminsdk.*\.json$|\.pem$|\.p12$|\.key$)'; then
+            echo "ERROR: Sensitive config or key file is tracked in git."
             FOUND=1
           fi
-          if grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=security-emulator.yml '"type"[[:space:]]*:[[:space:]]*"service_account"|-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' .; then
-            echo "ERROR: Embedded private key or service account JSON content detected."
+          if grep -rnE --exclude=security-emulator.yml '(AIza[0-9A-Za-z\-_]{20,}|sk_(live|test)_[0-9A-Za-z]+|"type"[[:space:]]*:[[:space:]]*"service_account"|BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY)' server scripts .github 2>/dev/null; then
+            echo "ERROR: Potential hardcoded secret detected."
+            FOUND=1
+          fi
+          if grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=dist-server --exclude=security-emulator.yml --exclude=firebase-applet-config.json '(sk_(live|test)_[0-9A-Za-z]+|"type"[[:space:]]*:[[:space:]]*"service_account"|-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)' . 2>/dev/null; then
+            echo "ERROR: Embedded private key, Stripe key, or service account JSON content detected."
             FOUND=1
           fi
           if [ "$FOUND" -ne 0 ]; then
@@ -81,6 +85,19 @@ jobs:
           if [ -f tsconfig.server.json ]; then
             npx tsc -p tsconfig.server.json
           fi
+
+      - name: Verify dist excludes docs
+        run: |
+          test ! -e dist/docs
+          test ! -e dist/server/docs
+          test ! -e dist/runbook-deploy-rollback.md
+          test ! -e dist-server/docs
+          test ! -e dist-server/server/docs
+          if grep -rn "runbook-deploy-rollback" dist/ 2>/dev/null; then
+            echo "Found runbook reference inside dist/"
+            exit 1
+          fi
+          node scripts/verify-deps.mjs
 
       - name: Run billing HTTP tests
         env:

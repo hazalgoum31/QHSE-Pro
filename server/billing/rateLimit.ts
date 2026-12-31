@@ -1,1 +1,1 @@
-export * from './rateLimitStore';
+export * from './rateLimitStore.js';

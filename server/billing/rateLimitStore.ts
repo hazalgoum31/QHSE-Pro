@@ -5,6 +5,7 @@ export interface RateLimitDecision {
 }
 
 export interface RateLimitStore {
+  readonly isShared?: boolean;
   consume(key: string, windowMs: number, max: number): Promise<RateLimitDecision>;
 }
 
@@ -32,6 +33,7 @@ export function createRedisRateLimitStore(
   const failMode = options?.failMode ?? 'closed';
 
   return {
+    isShared: true,
     async consume(key: string, windowMs: number, max: number): Promise<RateLimitDecision> {
       try {
         const [count, ttlMs] = await redis.eval(FIXED_WINDOW_LUA, 1, key, windowMs);
@@ -82,6 +84,7 @@ export function createInMemoryRateLimitStore(options?: {
   }
 
   return {
+    isShared: false,
     async consume(key: string, windowMs: number, max: number): Promise<RateLimitDecision> {
       const currentMs = now();
       let bucket = buckets.get(key);

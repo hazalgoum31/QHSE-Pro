@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 
 const REQUIRED_RUNTIME = ['firebase-admin', 'express'];
 const FORBIDDEN_IN_DEPS = new Set([
@@ -64,7 +65,30 @@ function main() {
     process.exit(1);
   }
 
+  verifyDistExcludesDocs();
+  if (process.exitCode && process.exitCode !== 0) {
+    process.exit(process.exitCode);
+  }
+
   console.log('DEP_GUARD_OK:', REQUIRED_RUNTIME.join(', '));
+}
+
+function verifyDistExcludesDocs() {
+  const cwd = process.cwd();
+  const forbiddenPaths = [
+    path.join(cwd, 'dist', 'docs'),
+    path.join(cwd, 'dist', 'runbook-deploy-rollback.md'),
+    path.join(cwd, 'dist', 'server', 'docs'),
+    path.join(cwd, 'dist-server', 'docs'),
+    path.join(cwd, 'dist-server', 'server', 'docs'),
+  ];
+
+  for (const target of forbiddenPaths) {
+    if (fs.existsSync(target)) {
+      console.error(`[verify-deps] Forbidden documentation artifact found: ${target}`);
+      process.exitCode = 1;
+    }
+  }
 }
 
 main();

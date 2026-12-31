@@ -9,8 +9,8 @@ import {
   createTrialOrganization,
   redeemSubscriptionVoucherAtomic,
   type VerifiedBillingCaller,
-} from './subscriptionService';
-import { createInMemoryRateLimitStore, type RateLimitStore } from './rateLimitStore';
+} from './subscriptionService.js';
+import { createInMemoryRateLimitStore, type RateLimitStore } from './rateLimitStore.js';
 
 export interface RateLimitRule {
   windowMs: number;
@@ -39,7 +39,7 @@ export function parseAllowedOrigins(raw: string | undefined): string[] {
   if (!raw || typeof raw !== 'string') return [];
   const origins = new Set<string>();
   for (const part of raw.split(',')) {
-    const trimmed = part.trim();
+    const trimmed = part.trim().replace(/\/+$/, '');
     if (!trimmed || trimmed === '*') continue;
     try {
       const parsed = new URL(trimmed);
@@ -51,6 +51,36 @@ export function parseAllowedOrigins(raw: string | undefined): string[] {
     }
   }
   return Array.from(origins);
+}
+
+export function assertProductionAllowedOrigins(
+  env: NodeJS.ProcessEnv,
+  explicitOrigins?: string[]
+): string[] {
+  const rawEntries = (
+    explicitOrigins !== undefined
+      ? explicitOrigins
+      : (env.ALLOWED_ORIGINS ?? '').split(',')
+  )
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  if (
+    env.NODE_ENV === 'production' &&
+    (rawEntries.length === 0 || rawEntries.includes('*'))
+  ) {
+    throw new Error(
+      'STARTUP_GUARD_FAILED: ALLOWED_ORIGINS must be an explicit allowlist in production.'
+    );
+  }
+
+  const normalized = parseAllowedOrigins(rawEntries.join(','));
+  if (env.NODE_ENV === 'production' && normalized.length === 0) {
+    throw new Error(
+      'STARTUP_GUARD_FAILED: ALLOWED_ORIGINS must be an explicit allowlist in production.'
+    );
+  }
+  return normalized;
 }
 
 function mapBillingErrorStatus(code: BillingError['code']): number {
@@ -97,7 +127,7 @@ function sendJsonError(res: Response, status: number, error: string, message?: s
 export function createBillingApp(deps: BillingHttpDeps): express.Express {
   const allowedOriginSet = new Set(
     (deps.allowedOrigins ?? parseAllowedOrigins(process.env.ALLOWED_ORIGINS))
-      .map((origin) => origin.trim())
+      .map((origin) => origin.trim().replace(/\/+$/, ''))
       .filter((origin) => origin.length > 0 && origin !== '*')
   );
   const logError = deps.logger?.error?.bind(deps.logger) ?? console.error;
@@ -127,13 +157,17 @@ export function createBillingApp(deps: BillingHttpDeps): express.Express {
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     const originHeader = req.headers.origin;
-    if (typeof originHeader === 'string' && originHeader.length > 0) {
+    const origin =
+      typeof originHeader === 'string'
+        ? originHeader.trim().replace(/\/+$/, '')
+        : '';
+    if (origin) {
       res.setHeader('Vary', 'Origin');
-      if (!allowedOriginSet.has(originHeader)) {
-        sendJsonError(res, 403, 'ORIGIN_NOT_ALLOWED', 'Request origin is not permitted.');
+      if (!allowedOriginSet.has(origin)) {
+        sendJsonError(res, 403, 'CORS_ORIGIN_FORBIDDEN');
         return;
       }
-      res.setHeader('Access-Control-Allow-Origin', originHeader);
+      res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
       res.setHeader('Access-Control-Max-Age', '600');

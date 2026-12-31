@@ -1,0 +1,43 @@
+# الاعتمادات والمخرجات المحلية (تُبنى داخل مراحل Dockerfile)
+node_modules
+dist
+dist-server
+dev-dist
+build
+coverage
+reports
+.firebase
+.vitest
+
+# الملفات السرية وبيانات الاعتماد (لا تُنسخ إلى الصورة أبدًا)
+.env
+.env.*
+!.env.example
+*service-account*.json
+*service_account*.json
+*firebase-adminsdk*.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# الاختبارات وإعدادات المحاكي والـ CI
+tests
+vitest*.config.*
+.github
+.gitignore
+.git
+.vscode
+.idea
+
+# التوثيق والملفات غير اللازمة لتشغيل الخادم
+docs
+docs/**
+*.md
+Dockerfile*
+docker-compose*
+.dockerignore

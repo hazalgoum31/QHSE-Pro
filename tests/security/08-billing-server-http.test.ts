@@ -114,16 +114,42 @@ describe('08 — Billing Server HTTP (CORS, Auth, Validation & Safe Errors)', ()
     }
   });
 
-  it('enforces exact CORS allowlist on preflight and blocks disallowed origins', async () => {
+  it('enforces exact CORS allowlist on preflight and POST while blocking disallowed origins', async () => {
     const ok = await fetch(`${baseUrl}/api/billing/trials`, { method: 'OPTIONS', headers: { Origin: ALLOWED_ORIGIN } });
     expect(ok.status).toBe(204);
     expect(ok.headers.get('access-control-allow-origin')).toBe(ALLOWED_ORIGIN);
     expect(ok.headers.get('vary')).toBe('Origin');
 
-    const blocked = await fetch(`${baseUrl}/api/billing/trials`, { method: 'OPTIONS', headers: { Origin: DISALLOWED_ORIGIN } });
-    expect(blocked.status).toBe(403);
-    expect(blocked.headers.get('access-control-allow-origin')).toBeNull();
-    expect(await blocked.json()).toMatchObject({ error: 'ORIGIN_NOT_ALLOWED' });
+    const okTrailingSlash = await fetch(`${baseUrl}/api/billing/trial`, {
+      method: 'OPTIONS',
+      headers: { Origin: `${ALLOWED_ORIGIN}/` },
+    });
+    expect(okTrailingSlash.status).toBe(204);
+    expect(okTrailingSlash.headers.get('access-control-allow-origin')).toBe(ALLOWED_ORIGIN);
+    expect(okTrailingSlash.headers.get('vary')).toBe('Origin');
+
+    const blockedOptions = await fetch(`${baseUrl}/api/billing/trial`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: DISALLOWED_ORIGIN,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'Authorization, Content-Type',
+      },
+    });
+    expect(blockedOptions.status).toBe(403);
+    expect(blockedOptions.headers.get('access-control-allow-origin')).toBeNull();
+    expect(blockedOptions.headers.get('vary')).toBe('Origin');
+    expect(await blockedOptions.json()).toEqual({ error: 'CORS_ORIGIN_FORBIDDEN' });
+
+    const blockedPost = await fetch(`${baseUrl}/api/billing/trial`, {
+      method: 'POST',
+      headers: { Origin: DISALLOWED_ORIGIN, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(blockedPost.status).toBe(403);
+    expect(blockedPost.headers.get('access-control-allow-origin')).toBeNull();
+    expect(blockedPost.headers.get('vary')).toBe('Origin');
+    expect(await blockedPost.json()).toEqual({ error: 'CORS_ORIGIN_FORBIDDEN' });
   });
 
   it('rejects missing, invalid, and unverified tokens plus malformed JSON', async () => {

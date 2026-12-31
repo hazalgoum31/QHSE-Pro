@@ -7,7 +7,10 @@ import {
   type RateLimitStore,
   type RedisLikeClient,
 } from '../../server/billing/rateLimitStore.js';
-import { createBillingServer } from '../../server/server.js';
+import {
+  assertProductionRateLimitStore,
+  createBillingServer,
+} from '../../server/server.js';
 
 /**
  * مخزن مشترك في الذاكرة يحاكي عدادًا مركزيًا ذريًا (مثل Redis Lua)
@@ -190,5 +193,71 @@ describe('11 — Shared Rate Limiter (Redis Lua & Multi-Replica server.ts)', () 
 
     const health = await fetch(`${replicaB.url}/healthz`);
     expect(health.status).toBe(200);
+  });
+
+  it('assertProductionRateLimitStore enforces shared store in multi-replica production deployments', () => {
+    const sharedStore = createRedisRateLimitStore({
+      eval: async () => [1, 60_000],
+    });
+    const memoryStore = createInMemoryRateLimitStore();
+
+    // Non-production allows memory default and detects shared when provided
+    expect(assertProductionRateLimitStore({ env: { NODE_ENV: 'development' } })).toBe('memory');
+    expect(
+      assertProductionRateLimitStore({ env: { NODE_ENV: 'test' }, rateLimitStore: sharedStore })
+    ).toBe('shared');
+
+    // Production without store fails closed by default (autoscaling posture)
+    expect(() =>
+      assertProductionRateLimitStore({ env: { NODE_ENV: 'production' } })
+    ).toThrow('STARTUP_GUARD_FAILED');
+
+    // Production with explicit multi-replica fails even with single-replica override
+    expect(() =>
+      assertProductionRateLimitStore({
+        env: {
+          NODE_ENV: 'production',
+          CLOUD_RUN_MAX_INSTANCES: '3',
+          ALLOW_SINGLE_REPLICA_IN_MEMORY: 'true',
+        },
+        rateLimitStore: memoryStore,
+      })
+    ).toThrow('STARTUP_GUARD_FAILED');
+
+    // Production with storeMode='memory' fails on multi-replica
+    expect(() =>
+      assertProductionRateLimitStore({
+        env: { NODE_ENV: 'production', REPLICA_COUNT: '2' },
+        rateLimitStore: createSharedTestStore(),
+        storeMode: 'memory',
+      })
+    ).toThrow('STARTUP_GUARD_FAILED');
+
+    // Single pinned replica with explicit opt-in is permitted
+    expect(
+      assertProductionRateLimitStore({
+        env: {
+          NODE_ENV: 'production',
+          REPLICA_COUNT: '1',
+          ALLOW_SINGLE_REPLICA_IN_MEMORY: 'true',
+        },
+      })
+    ).toBe('memory');
+
+    // Shared Redis store passes in multi-replica production
+    expect(
+      assertProductionRateLimitStore({
+        env: { NODE_ENV: 'production', CLOUD_RUN_MAX_INSTANCES: '10' },
+        rateLimitStore: sharedStore,
+      })
+    ).toBe('shared');
+
+    // createBillingServer enforces the guard automatically on boot
+    expect(() =>
+      createBillingServer({
+        env: { NODE_ENV: 'production', KUBERNETES_REPLICAS: '2' },
+        verifyIdToken: async () => ({ uid: 'u1', email_verified: true }),
+      })
+    ).toThrow('STARTUP_GUARD_FAILED');
   });
 });

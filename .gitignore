@@ -4,6 +4,7 @@ functions/node_modules/
 
 # Build & test outputs
 dist/
+dist-server/
 dev-dist/
 build/
 reports/
