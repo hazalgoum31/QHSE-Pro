@@ -49,7 +49,7 @@ import { getTranslations } from './lib/i18n';
 import {
   getLocalizedPollOptions,
   getLocalizedPollQuestion,
-  hasPollTranslation,
+  useAutoTranslatedPolls,
 } from './lib/pollLocalization';
 import { canAccessModule, getDaysUntilExpiry, isExpiringSoon, isSubscriptionActive } from './lib/rbac';
 import type {
@@ -227,6 +227,11 @@ export default function App() {
   // Platform Updates & Anonymous Opinion Polls broadcast feed modal
   const [platformUpdates, setPlatformUpdates] = useState<PlatformUpdate[]>([]);
   const [platformPolls, setPlatformPolls] = useState<PlatformPoll[]>([]);
+  const {
+    localizedPolls,
+    translatingIds: translatingPollIds,
+    translationError: pollTranslationError,
+  } = useAutoTranslatedPolls(platformPolls, lang);
   const [platformPollResponses, setPlatformPollResponses] = useState<PlatformPollResponse[]>([]);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [lastSeenUpdateId, setLastSeenUpdateId] = useState<string>(() => {
@@ -1684,12 +1689,18 @@ export default function App() {
                 </div>
               )}
 
-              {platformPolls.map((poll) => {
+              {pollTranslationError && (
+                <div className="px-4 py-2 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200">
+                  {pollTranslationError}
+                </div>
+              )}
+
+              {localizedPolls.map((poll) => {
                 const alreadyVoted = votedPollIds.includes(poll.id);
                 const draft = pollDrafts[poll.id] || { optionIndex: -1, rating: 0, comment: '' };
                 const localizedQuestion = getLocalizedPollQuestion(poll, lang);
                 const localizedOptions = getLocalizedPollOptions(poll, lang);
-                const isTranslated = hasPollTranslation(poll, lang);
+                const isTranslating = translatingPollIds.has(poll.id);
                 return (
                   <div
                     key={poll.id}
@@ -1699,13 +1710,13 @@ export default function App() {
                       <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         {localizedQuestion}
                       </h4>
-                      {!isTranslated && (
-                        <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                      {isTranslating && (
+                        <p className="text-[11px] text-teal-700 dark:text-teal-400">
                           {lang === 'fr'
-                            ? 'Ce sondage n’a pas encore été traduit en français — texte d’origine affiché.'
+                            ? 'Traduction automatique…'
                             : lang === 'en'
-                              ? 'This poll has not been translated into English yet — showing original text.'
-                              : 'لم تتم ترجمة هذا الاستطلاع إلى العربية بعد — يتم عرض النص الأصلي.'}
+                              ? 'Translating automatically…'
+                              : 'جاري الترجمة التلقائية…'}
                         </p>
                       )}
                       <p className="text-xs text-slate-500">

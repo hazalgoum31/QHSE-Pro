@@ -372,43 +372,6 @@ export async function publishPlatformPoll(input: {
   }
 }
 
-export async function updatePlatformPollTranslations(
-  poll: PlatformPoll,
-  input: {
-    questionAr?: string;
-    questionFr?: string;
-    questionEn?: string;
-    optionsAr?: string[];
-    optionsFr?: string[];
-    optionsEn?: string[];
-  }
-): Promise<void> {
-  const count = poll.options.length;
-  const patch: Record<string, unknown> = {};
-
-  const qAr = (input.questionAr ?? '').trim().slice(0, 220);
-  const qFr = (input.questionFr ?? '').trim().slice(0, 220);
-  const qEn = (input.questionEn ?? '').trim().slice(0, 220);
-  if (qAr) patch.questionAr = qAr;
-  if (qFr) patch.questionFr = qFr;
-  if (qEn) patch.questionEn = qEn;
-
-  const optsAr = alignTranslatedOptions(input.optionsAr, count);
-  const optsFr = alignTranslatedOptions(input.optionsFr, count);
-  const optsEn = alignTranslatedOptions(input.optionsEn, count);
-  if (optsAr) patch.optionsAr = optsAr;
-  if (optsFr) patch.optionsFr = optsFr;
-  if (optsEn) patch.optionsEn = optsEn;
-
-  if (Object.keys(patch).length === 0) return;
-
-  try {
-    await updateDoc(doc(db, 'platformPolls', poll.id), patch);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `platformPolls/${poll.id}`);
-  }
-}
-
 export async function togglePlatformPollActive(poll: PlatformPoll, active: boolean): Promise<void> {
   try {
     await updateDoc(doc(db, 'platformPolls', poll.id), { active });
