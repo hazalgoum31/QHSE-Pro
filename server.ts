@@ -3,6 +3,8 @@ import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 
 type SupportedLang = 'ar' | 'fr' | 'en';
 
@@ -20,6 +22,30 @@ const RATE_MAX_REQUESTS = 30;
 
 const translationCache = new Map<string, TranslationResultMap>();
 const ipBuckets = new Map<string, { count: number; resetAt: number }>();
+
+// API-01: translation is a paid Gemini call, so every request must carry a
+// verified Firebase ID token. Token verification is skipped only when no
+// Firebase credentials exist (local emulator/dev without admin init).
+async function requireVerifiedUser(req: Request): Promise<{ uid: string } | null> {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length).trim() : '';
+  if (!token) return null;
+  try {
+    if (getApps().length === 0) {
+      const projectId = process.env.FIREBASE_PROJECT_ID || process.env.GCLOUD_PROJECT;
+      if (!projectId || process.env.NODE_ENV === 'production') {
+        initializeApp();
+      } else {
+        initializeApp({ projectId });
+      }
+    }
+    const decoded = await getAuth(getApp()).verifyIdToken(token, true);
+    if (decoded.email_verified !== true) return null;
+    return { uid: decoded.uid };
+  } catch {
+    return null;
+  }
+}
 
 // OPS-01: Periodic TTL cleanup prevents unbounded memory growth from expired IP entries
 const IP_BUCKET_CLEANUP_MS = 5 * 60_000;
@@ -122,6 +148,16 @@ async function createApp() {
   app.use('/api', express.json({ limit: '16kb' }));
 
   app.post('/api/polls/translate', async (req: Request, res: Response) => {
+    // API-01: authenticated callers only — protect the paid Gemini quota.
+    const caller = await requireVerifiedUser(req);
+    if (!caller) {
+      res.status(401).json({
+        error: 'UNAUTHENTICATED',
+        message: 'Sign in with a verified account to use automatic translation.',
+      });
+      return;
+    }
+
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkRateLimit(clientIp)) {
       res.status(429).json({

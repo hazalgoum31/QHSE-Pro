@@ -53,14 +53,16 @@ service cloud.firestore {
       return profileExists() && myProfile().status == 'active';
     }
 
+    // SEC-02: subscription expiry is enforced strictly. Organizations lacking the
+    // server-computed `subscriptionExpiresAtTs` field are DENIED (fail-closed) —
+    // run the subscription backfill before deploying these rules to production,
+    // otherwise legacy organizations without the timestamp lose access.
     function isOrgSubscriptionActive(orgId) {
       return orgId is string
         && exists(/databases/$(database)/documents/organizations/$(orgId))
         && get(/databases/$(database)/documents/organizations/$(orgId)).data.subscriptionStatus in ['active', 'trial']
-        && (
-          !('subscriptionExpiresAtTs' in get(/databases/$(database)/documents/organizations/$(orgId)).data) ||
-          get(/databases/$(database)/documents/organizations/$(orgId)).data.subscriptionExpiresAtTs > request.time
-        );
+        && 'subscriptionExpiresAtTs' in get(/databases/$(database)/documents/organizations/$(orgId)).data
+        && get(/databases/$(database)/documents/organizations/$(orgId)).data.subscriptionExpiresAtTs > request.time;
     }
 
     function isOrgMember(orgId) {
@@ -602,7 +604,7 @@ service cloud.firestore {
 
     function isValidBackup(data) {
       return data.keys().hasAll(['orgId', 'label', 'ownerId', 'createdByName', 'totalDocs', 'collectionsCount', 'formatVersion', 'createdAt'])
-        && data.keys().hasOnly(['orgId', 'label', 'ownerId', 'createdByName', 'totalDocs', 'collectionsCount', 'formatVersion', 'createdAt'])
+        && data.keys().hasOnly(['orgId', 'label', 'ownerId', 'createdByName', 'totalDocs', 'collectionsCount', 'formatVersion', 'createdAt', 'status', 'totalChunks', 'expectedDocsCount', 'updatedAt'])
         && isValidId(data.orgId)
         && isStr(data.label, 1, 140)
         && isValidId(data.ownerId)
@@ -610,6 +612,10 @@ service cloud.firestore {
         && data.totalDocs is int && data.totalDocs >= 0
         && data.collectionsCount is int && data.collectionsCount >= 0
         && isStr(data.formatVersion, 1, 20)
+        && (!('status' in data) || data.status in ['creating', 'completed', 'failed'])
+        && (!('totalChunks' in data) || (data.totalChunks is int && data.totalChunks >= 0))
+        && (!('expectedDocsCount' in data) || (data.expectedDocsCount is int && data.expectedDocsCount >= 0))
+        && (!('updatedAt' in data) || data.updatedAt is timestamp)
         && data.createdAt is timestamp;
     }
 
@@ -769,9 +775,12 @@ service cloud.firestore {
         (isSignedIn() && request.auth.uid == userId) ||
         isOrgAdmin(existing().orgId)
       );
+      // SEC-03: listing user profiles also requires an active subscription,
+      // so expired organizations cannot enumerate member emails/names.
       allow list: if hasActiveProfile() &&
         myProfile().role == 'admin' &&
-        resource.data.orgId == myProfile().orgId;
+        resource.data.orgId == myProfile().orgId &&
+        isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(userId) && isVerified() && isValidUser(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
@@ -1140,8 +1149,16 @@ service cloud.firestore {
       allow list: if hasActiveProfile() && myProfile().role == 'admin' && resource.data.orgId == myProfile().orgId && isOrgSubscriptionActive(myProfile().orgId);
       allow create: if isValidId(backupId) && isOrgAdmin(incoming().orgId) && isValidBackup(incoming())
         && incoming().ownerId == request.auth.uid
-        && incoming().createdAt == request.time;
-      allow update: if false;
+        && incoming().createdAt == request.time
+        && (!('status' in incoming()) || incoming().status == 'creating');
+      // BKP-01: status lifecycle only — no other field may change after creation
+      allow update: if isValidId(backupId) && isOrgAdmin(existing().orgId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.status in ['completed', 'failed']
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.orgId == resource.data.orgId
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.createdAt == resource.data.createdAt;
       allow delete: if isValidId(backupId) && isOrgAdmin(existing().orgId);
 
       match /chunks/{chunkId} {
