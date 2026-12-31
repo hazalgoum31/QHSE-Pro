@@ -955,6 +955,14 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {[
               {
+                src: '/icon-1024.png',
+                filename: 'qhse-pro-icon-1024.png',
+                title: lang === 'ar' ? 'أيقونة فائقة الدقة (1024)' : lang === 'fr' ? 'Icône haute résolution (1024)' : 'High-Res App Icon (1024)',
+                meta: '1024 × 1024 · PNG',
+                use: lang === 'ar' ? 'متاجر التطبيقات والطباعة' : lang === 'fr' ? 'Stores & impression' : 'App stores & high-DPI use',
+                wide: false,
+              },
+              {
                 src: '/pwa-512x512.png',
                 filename: 'qhse-pro-icon-512.png',
                 title: lang === 'ar' ? 'أيقونة التطبيق الرسمية' : lang === 'fr' ? 'Icône officielle' : 'Official App Icon',
@@ -973,9 +981,9 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
               {
                 src: '/icon.svg',
                 filename: 'qhse-pro-logo.svg',
-                title: lang === 'ar' ? 'الشعار المتجه (فيكتور)' : lang === 'fr' ? 'Logo vectoriel' : 'Vector Logo',
-                meta: 'SVG · Scalable',
-                use: lang === 'ar' ? 'الطباعة والتصميم بأي حجم' : lang === 'fr' ? 'Impression & design haute qualité' : 'Print & any resolution',
+                title: lang === 'ar' ? 'الشعار بصيغة SVG' : lang === 'fr' ? 'Logo SVG' : 'SVG Logo',
+                meta: 'SVG · 512 × 512',
+                use: lang === 'ar' ? 'الويب والواجهات المدمجة' : lang === 'fr' ? 'Web & interfaces intégrées' : 'Web & app header icon',
                 wide: false,
               },
               {
@@ -1009,7 +1017,7 @@ export function PlatformConsole({ metrics, vouchers, updates, polls, pollRespons
               >
                 <div className="h-36 rounded-lg bg-slate-100 dark:bg-slate-800/70 flex items-center justify-center overflow-hidden p-3">
                   <img
-                    src={asset.src}
+                    src={asset.wide ? asset.src : `${asset.src}?v=2`}
                     alt={asset.title}
                     className={
                       asset.wide
